@@ -25,7 +25,7 @@ type Expr = ast.Expr
 type Stmt = ast.Stmt
 type Name = ast.Name
 type Gen = emit.Gen
-type V = emit.V
+type Value = emit.Value
 type Loc = emit.Loc
 type Local = emit.Local
 type Root = emit.Root
@@ -46,10 +46,10 @@ const NO_ARENA = Local()
 fn fail(code: Str, pos: Pos, msg: Str) -> Error:
   reader.fail(code, pos, msg)
 
-fn unit() -> V:
-  V(t: UNIT, r: "0")
-fn never() -> V:
-  V(t: NEVER, r: "0")
+fn unit() -> Value:
+  Value(ty: UNIT, register: "0")
+fn never() -> Value:
+  Value(ty: NEVER, register: "0")
 
 # ------------------------------------------------------------- names and places
 
@@ -158,21 +158,21 @@ fn bind_as(g: inout Gen, l: sink Local, arg: Int):
   g.fs[g.top].locals.push!(x)
 
 # Binds a borrowed or simple value to a name that never changes.
-fn bind_value(g: inout Gen, n: Name, v: V):
+fn bind_value(g: inout Gen, n: Name, v: Value):
   return if n.s == "_" and not ast.is_hole(n)
-  g.notes.type_at!(n.pos, n.mark, v.t)
-  let s = g.spill!(v.t, v.r)
+  g.notes.type_at!(n.pos, n.mark, v.ty)
+  let s = g.spill!(v.ty, v.register)
   let id = g.id!()
-  bind(g!, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.tied(), whole: v.whole, still: v.still))
+  bind(g!, Local(name: n.s, mark: n.mark, addr: s, t: v.ty, reg: v.reg, id: id, life: v.tied(), whole: v.whole, still: v.still))
 # The same for all of `v`, or for one member of it. If `loose`, nothing but this name can use the memory of `v`, so the name can give its
 # value away.
-fn bind_part(g: inout Gen, n: Name, v: V, loose: Bool):
+fn bind_part(g: inout Gen, n: Name, v: Value, loose: Bool):
   let mark = g.fs[g.top].locals.len()
   bind_value(g!, n, v)
-  if loose and g.ts.heap(v.t) and g.ts.agg(v.t) and g.fs[g.top].locals.len() > mark:
+  if loose and g.ts.heap(v.ty) and g.ts.agg(v.ty) and g.fs[g.top].locals.len() > mark:
     g.fs[g.top].locals[mark].own = true
     let addr = g.fs[g.top].locals[mark].addr
-    g.homes.set!(addr, v.r)
+    g.homes.set!(addr, v.register)
 # Notes where the names from `start` on are used, all of which is in `us`. `tail` and `names` are as in `Uses`.
 fn note_names(g: inout Gen, us: [Use], start: Int, tail: Bool, names: Bool):
   var last = Map<Str, emit.Last>()
@@ -193,9 +193,9 @@ fn give_out(g: inout Gen, n: Name):
     g.fs[g.top].locals[(g.fs[g.top].locals.len() - 1)].opened = n.pos
 
 # `let` and `var`: ends the statement that began at cleanup `from`, and gives its value to a variable.
-fn declare(g: inout Gen, n: Name, value: sink V, from: Int, changes: Bool):
+fn declare(g: inout Gen, n: Name, value: sink Value, from: Int, changes: Bool):
   let v = g.close!(from, value)
-  g.notes.type_at!(n.pos, n.mark, v.t)
+  g.notes.type_at!(n.pos, n.mark, v.ty)
   if n.s == "_":
     g.close_all!(from)
     return ()
@@ -203,14 +203,14 @@ fn declare(g: inout Gen, n: Name, value: sink V, from: Int, changes: Bool):
     bind_value(g!, n, v)
     return ()
   # A temporary already has a place of its own.
-  var addr = v.r
+  var addr = v.register
   if v.life > 0:
     g.take!(v)
   else:
-    addr = g.spill!(v.t, v.r)
-  let own = g.ts.heap(v.t) and (changes or v.life > 0)
-  let life = if own then g.hold_value!(v.t, addr) else 0
-  var l = Local(name: n.s, mark: n.mark, addr: addr, t: v.t, mutable: changes, reg: v.reg, life: life, whole: own, own: own)
+    addr = g.spill!(v.ty, v.register)
+  let own = g.ts.heap(v.ty) and (changes or v.life > 0)
+  let life = if own then g.hold_value!(v.ty, addr) else 0
+  var l = Local(name: n.s, mark: n.mark, addr: addr, t: v.ty, mutable: changes, reg: v.reg, life: life, whole: own, own: own)
   if changes:
     let id = new_var(g!, v.reg)
     l.root = Root(id: id, depth: g.fs[g.top].depth)
@@ -240,7 +240,7 @@ fn loc(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
   var next = 0
   loc_at(g!, p, e, ixs, next!)
 
-fn first_indexes(g: inout Gen, p: Prog, e: Expr) -> [V] | Error:
+fn first_indexes(g: inout Gen, p: Prog, e: Expr) -> [Value] | Error:
   var ixs = []
   # Only variables can move. A constant is a new value at each use.
   if is_variable(g!, e)?:
@@ -252,23 +252,23 @@ fn is_variable(g: inout Gen, e: Expr) -> Bool | Error:
   is_local(g!, n)
 
 # The indexes of a place that `next` runs after, and may change what they came from
-fn settled_indexes(g: inout Gen, p: Prog, e: Expr, next: Expr) -> [V] | Error:
+fn settled_indexes(g: inout Gen, p: Prog, e: Expr, next: Expr) -> [Value] | Error:
   let ixs = first_indexes(g!, p, e)?
   if walk.calls(next) then settled(g!, ixs) else ixs
-fn settled(g: inout Gen, given: sink [V]) -> [V]:
+fn settled(g: inout Gen, given: sink [Value]) -> [Value]:
   var ixs = given
   for i in 0..ixs.len():
     let v = ixs[i]
-    if g.ts.agg(v.t):
-      if g.ts.heap(v.t):
+    if g.ts.agg(v.ty):
+      if g.ts.heap(v.ty):
         ixs[i] = g.own!(v)
       else:
-        let s = g.slot_for!(v.t)
-        g.store!(v.t, v.r, s)
-        ixs[i].r = s
+        let s = g.slot_for!(v.ty)
+        g.store!(v.ty, v.register, s)
+        ixs[i].register = s
   ixs
 
-fn indexes(g: inout Gen, p: Prog, e: Expr, out: inout [V]) -> () | Error:
+fn indexes(g: inout Gen, p: Prog, e: Expr, out: inout [Value]) -> () | Error:
   match e.kind:
     m: ast.Member -> indexes(g!, p, m.of[0], out!)
     i: ast.Index:
@@ -285,7 +285,7 @@ fn indexes(g: inout Gen, p: Prog, e: Expr, out: inout [V]) -> () | Error:
       ()
     _ -> ()
 
-fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Error:
+fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [Value], next: inout Int) -> Loc | Error:
   match e.kind:
     n: Name:
       let l = local_of(g!, n)?
@@ -320,13 +320,13 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
           let parts = g.ts.all[b.t].parts
           v = if is_map then expr_ty(g!, p, i.sides[1], parts[0])? else position(g!, p, i.sides[1])?
         return map_place(g!, p, b, v, e.pos) if g.ts.is_map(b.t)
-        return item_place(g!, p, b, v.r, e.pos)
+        return item_place(g!, p, b, v.register, e.pos)
     _ -> ()
   let v = value(g!, p, e, ANY)?
   if g.notes.all_values:
-    g.notes.value_at!(ends_at(e), v.t)
-  let addr = g.at_home!(v.t, v.r)
-  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
+    g.notes.value_at!(ends_at(e), v.ty)
+  let addr = g.at_home!(v.ty, v.register)
+  Loc(t: v.ty, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
 
 # A part of a variable, such as `(if c then xs else ys)`, that `next` runs after. It becomes a copy if `next` changes the variable.
 fn kept(g: inout Gen, l: Loc, e: Expr, next: Expr) -> Loc:
@@ -335,7 +335,7 @@ fn kept(g: inout Gen, l: Loc, e: Expr, next: Expr) -> Loc:
     let r = g.read!(l)
     copies.note(g!, r, e)
     let v = g.own!(r)
-    return Loc(t: v.t, addr: g.at_home!(v.t, v.r), reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.whole and v.life > 0)
+    return Loc(t: v.ty, addr: g.at_home!(v.ty, v.register), reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.whole and v.life > 0)
   l
 
 fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
@@ -418,11 +418,11 @@ fn item_place(g: inout Gen, p: Prog, b: Loc, i: Str, pos: Pos) -> Loc | Error:
 
 # An index or an end of a range. `i + 1` and other sums with a small part have no check of their own: a result that does not fit is never a
 # place in a list, so the check of the place finds it, and then `sum_fits` says what happened.
-fn position(g: inout Gen, p: Prog, e: Expr) -> V | Error:
+fn position(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
   match e.kind:
     b: ast.Bin if b.op == "+" or b.op == "-" -> sum(g!, p, b, e)
     _ -> expr_ty(g!, p, e, INT)
-fn sum(g: inout Gen, p: Prog, b: ast.Bin, e: Expr) -> V | Error:
+fn sum(g: inout Gen, p: Prog, b: ast.Bin, e: Expr) -> Value | Error:
   # As in `value`
   let place = debug.part(g!, p, e.pos)
   exclusive(g!, [walk.of(b.sides[0]), walk.of(b.sides[1])], [])?
@@ -431,15 +431,15 @@ fn sum(g: inout Gen, p: Prog, b: ast.Bin, e: Expr) -> V | Error:
   debug.go_back(g!, place)
   let x = s[0]
   let y = s[1]
-  return never() if x.t == NEVER or y.t == NEVER or g.fs[g.top].dead
-  let known = not x.r.starts_with("%") and not y.r.starts_with("%")
-  if x.t != INT or y.t != INT or known or not (is_small(g, x.r) or is_small(g, y.r)):
+  return never() if x.ty == NEVER or y.ty == NEVER or g.fs[g.top].dead
+  let known = not x.register.starts_with("%") and not y.register.starts_with("%")
+  if x.ty != INT or y.ty != INT or known or not (is_small(g, x.register) or is_small(g, y.register)):
     let v = arith(g!, p, b.op, x, y, e.pos)?
     return g.conv!(p, v, INT, e.pos)
-  let r = g.l!((if b.op == "+" then "add" else "sub") + " {x.r}, {y.r}")
+  let r = g.l!((if b.op == "+" then "add" else "sub") + " {x.register}, {y.register}")
   let at = g.at!(p, e.pos)
-  g.sums.set!(r, "l {at}, l {Int(b.op[0])}, l {x.r}, l {y.r}")
-  V(t: INT, r: r)
+  g.sums.set!(r, "l {at}, l {Int(b.op[0])}, l {x.register}, l {y.register}")
+  Value(ty: INT, register: r)
 # Whether a value is far from the ends of `Int`
 fn is_small(g: Gen, r: Str) -> Bool:
   return g.small.has(r) if r.starts_with("%")
@@ -452,12 +452,12 @@ fn sum_fits(g: inout Gen, r: Str):
     g.o!("call $rt_sum_fits({args})")
 
 # `m[key]`: the value of a key that the map has.
-fn map_place(g: inout Gen, p: Prog, m: Loc, key: V, pos: Pos) -> Loc | Error:
-  let k = g.map_call!(p, m.t, "find", [m.addr, key.r])
+fn map_place(g: inout Gen, p: Prog, m: Loc, key: Value, pos: Pos) -> Loc | Error:
+  let k = g.map_call!(p, m.t, "find", [m.addr, key.register])
   let ok = g.unless!(g.op!("w", "csgel {k}, 0"))
   g.show_begin!()
   g.show_lit!("the map has no key ")
-  g.show!(key.t, key.r, true)
+  g.show!(key.ty, key.register, true)
   g.show_crash!(p, pos)
   g.place!(ok)
   map_value(g!, m, k)
@@ -519,7 +519,7 @@ fn in_arena(g: Gen, reg: Int, pos: Pos, what: Str) -> Error:
   fail("E103", pos, "this value lives in the arena `{name}`, which ends before {what}. Make it without `in: {name}`, or take a `.copy()` of it")
 
 # Makes a value safe to hand to the caller, who will have to free it.
-fn outlive(g: inout Gen, v: sink V, pos: Pos, what: Str) -> V | Error:
+fn outlive(g: inout Gen, v: sink Value, pos: Pos, what: Str) -> Value | Error:
   return in_arena(g, v.reg, pos, what) if v.reg >= 2
   # Memory in an arena outside a handler is copied even if this value is its only user.
   if v.reg == 1:
@@ -529,7 +529,7 @@ fn outlive(g: inout Gen, v: sink V, pos: Pos, what: Str) -> V | Error:
   v
 
 # `Gen.own` for the value of `e`. A variable that nothing uses afterwards gives its value away instead of copying it.
-fn own_of(g: inout Gen, v: sink V, e: Expr) -> V:
+fn own_of(g: inout Gen, v: sink Value, e: Expr) -> Value:
   let n = e.kind
   if v.shared != OWN and n is Name:
     return g.move_out!(v, n.s, n.mark) if may_move(g, v, e)
@@ -537,9 +537,9 @@ fn own_of(g: inout Gen, v: sink V, e: Expr) -> V:
   copies.note(g!, v, e)
   g.own!(v)
 # Whether nothing uses a part of something afterwards: a field of a variable at its last use, or anything in a temporary
-fn is_free(g: Gen, v: V, e: Expr) -> Bool:
-  return false if v.life == 0 or v.shared == OWN or v.whole or not g.parts.has(v.r) or not g.ts.heap(v.t)
-  return true if g.parts[v.r].loose
+fn is_free(g: Gen, v: Value, e: Expr) -> Bool:
+  return false if v.life == 0 or v.shared == OWN or v.whole or not g.parts.has(v.register) or not g.ts.heap(v.ty)
+  return true if g.parts[v.register].loose
   return false if e.kind is Name or not walk.is_fixed(e)
   let us = walk.of(e)
   return false if us.len() != 1
@@ -547,11 +547,11 @@ fn is_free(g: Gen, v: V, e: Expr) -> Bool:
   return false if not g.last_use(n.s, n.mark, v, us[0].path)
   let i = g.find_local(n.s, n.mark)
   not g.homes.has(g.fs[g.top].locals[i].addr)
-fn may_move(g: Gen, v: V, e: Expr) -> Bool:
+fn may_move(g: Gen, v: Value, e: Expr) -> Bool:
   let n = e.kind
   n is Name and (v.whole or is_mixed(g, n) or is_item(g, n)) and g.last_use(n.s, n.mark, v, "")
 # Whether `own_of` copies nothing
-fn gives_away(g: Gen, v: V, e: Expr) -> Bool:
+fn gives_away(g: Gen, v: Value, e: Expr) -> Bool:
   return true if may_move(g, v, e)
   is_free(g, v, e)
 # An item of a list that only the `for` has. The name owns the item, but not all that the cleanup of the list frees.
@@ -562,20 +562,20 @@ fn is_mixed(g: Gen, n: Name) -> Bool:
   let i = g.find_local(n.s, n.mark)
   i >= 0 and g.fs[g.top].locals[i].mixed
 # The same for the value of a block or function: other borrows are copied when their owner ends.
-fn leaving(g: inout Gen, v: sink V, e: Expr) -> V:
+fn leaving(g: inout Gen, v: sink Value, e: Expr) -> Value:
   let n = e.kind
-  if v.t == STR and n is Name and is_mixed(g, n) then own_of(g!, v, e) else v
+  if v.ty == STR and n is Name and is_mixed(g, n) then own_of(g!, v, e) else v
 # The same for the value of a branch, which goes into the place where the branches meet. What nothing uses afterwards moves there.
-fn meeting(g: inout Gen, v: sink V, e: Expr, w: Int) -> V:
-  if w == DROP or g.fs[g.top].dead or v.shared == OWN or not g.ts.heap(v.t) or not gives_away(g, v, e) then v else own_of(g!, v, e)
+fn meeting(g: inout Gen, v: sink Value, e: Expr, w: Int) -> Value:
+  if w == DROP or g.fs[g.top].dead or v.shared == OWN or not g.ts.heap(v.ty) or not gives_away(g, v, e) then v else own_of(g!, v, e)
 # The same for a part of something that ends with the block or function. `first` is its first cleanup.
-fn leaving_part(g: inout Gen, v: sink V, e: Expr, first: Int) -> V:
+fn leaving_part(g: inout Gen, v: sink Value, e: Expr, first: Int) -> Value:
   return v if g.cleanup_at(v.life) < first or v.life == 0
   if v.whole or not gives_away(g, v, e) then v else own_of(g!, v, e)
 
 # Prepares a value for storage inside a variable: checks regions and makes it own its memory. The caller has to store it right
 # away.
-fn keep(g: inout Gen, value: sink V, root: Root, e: Expr) -> V | Error:
+fn keep(g: inout Gen, value: sink Value, root: Root, e: Expr) -> Value | Error:
   var v = value
   if root.id == emit.THE_CALLER:
     v = outlive(g!, v, e.pos, "the caller's variable does")?
@@ -584,11 +584,11 @@ fn keep(g: inout Gen, value: sink V, root: Root, e: Expr) -> V | Error:
   g.take!(x)
   x
 
-fn write(g: inout Gen, p: Prog, l: Loc, value: sink V, e: Expr) -> () | Error:
+fn write(g: inout Gen, p: Prog, l: Loc, value: sink Value, e: Expr) -> () | Error:
   let c = g.conv!(p, value, l.t, e.pos)?
   if l.t == STR and l.row == "" and c.shared != OWN and c.reg == 0 and not gives_away(g, c, e):
     copies.note(g!, c, e)
-    g.o!("call $rt_str_set(l {l.addr}, l {c.r})")
+    g.o!("call $rt_str_set(l {l.addr}, l {c.register})")
     return ()
   let v = keep(g!, c, l.root, e)?
   if l.row != "":
@@ -596,15 +596,15 @@ fn write(g: inout Gen, p: Prog, l: Loc, value: sink V, e: Expr) -> () | Error:
     for i in 0..cells.len():
       let x = g.ts.all[l.t].fields[i]
       g.drop_at!(x.ty, cells[i])
-      g.store!(x.ty, g.load!(x.ty, g.add!(v.r, x.off)), cells[i])
+      g.store!(x.ty, g.load!(x.ty, g.add!(v.register, x.off)), cells[i])
   else:
     g.drop_at!(l.t, l.addr)
-    g.store!(l.t, v.r, l.addr)
+    g.store!(l.t, v.register, l.addr)
   ()
 
 # Turns a borrow of something changeable into a safe one. `place` is the borrowed expression, and `us` is what the code that runs
 # while the borrow lasts uses.
-fn settle(g: inout Gen, v: sink V, place: Expr, us: [Use]) -> V:
+fn settle(g: inout Gen, v: sink Value, place: Expr, us: [Use]) -> Value:
   let n = walk.root(place)
   if n is Name and not walk.changes_place(us, place):
     var x = v
@@ -680,7 +680,7 @@ fn probe_program(g: inout Gen, p: Prog) -> () | Error:
 
 # ------------------------------------------------------------- statements
 
-fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
+fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> Value | Error:
   let n = g.fs[g.top].locals.len()
   let from = g.fs[g.top].cleanups.len()
   let first = g.origins.len()
@@ -698,13 +698,13 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   emit.cut(g.opens!, opens)
   g.fs[g.top].blocks.pop!()
   g.fs[g.top].firsts.pop!()
-  if g.ts.scoped(v.t):
+  if g.ts.scoped(v.ty):
     for i in n..g.fs[g.top].locals.len():
       if g.fs[g.top].locals[i].gives:
-        return fail("E105", b[b.len() - 1].pos, "`" + g.ts.show(v.t) + "` cannot leave a block that binds a handler")
+        return fail("E105", b[b.len() - 1].pos, "`" + g.ts.show(v.ty) + "` cannot leave a block that binds a handler")
   stays(g, v, first, b[b.len() - 1].pos)?
   # Values from the arenas of this block end with it.
-  if v.reg > depth + 1 and v.t != NEVER:
+  if v.reg > depth + 1 and v.ty != NEVER:
     return in_arena(g, v.reg, b[b.len() - 1].pos, "the block does")
   g.fs[g.top].depth = depth
   let out = g.close!(from, v)
@@ -713,27 +713,27 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   out
 
 # Checks that nothing a struct holds ends here. Origins from `first` on belong to the code that ends.
-fn stays(g: Gen, v: V, first: Int, pos: Pos) -> () | Error:
-  return if not g.ts.holds(v.t) or g.ts.is_cap(v.t)
-  let unseen = fail("E105", pos, "it cannot be seen here where the capabilities in `" + g.ts.show(v.t) + "` come from")
-  let from = g.origin.get(v.r) else:
+fn stays(g: Gen, v: Value, first: Int, pos: Pos) -> () | Error:
+  return if not g.ts.holds(v.ty) or g.ts.is_cap(v.ty)
+  let unseen = fail("E105", pos, "it cannot be seen here where the capabilities in `" + g.ts.show(v.ty) + "` come from")
+  let from = g.origin.get(v.register) else:
     return unseen
   for os in from:
     for o in os:
       let x = g.origins[o]
       return unseen if x.kind is emit.From.Param and x.at < 0
-      return fail("E105", pos, "this `" + g.ts.show(v.t) + "` holds `{x.name}`, which ends here") if x.kind != emit.From.Param and o >= first
+      return fail("E105", pos, "this `" + g.ts.show(v.ty) + "` holds `{x.name}`, which ends here") if x.kind != emit.From.Param and o >= first
   ()
 # A variable lasts longer than its statement, so it cannot hold a value that is freed there.
-fn lasts(g: Gen, v: V, pos: Pos) -> () | Error:
-  if g.ts.holds(v.t) and g.origin.has(v.r):
-    for from in g.origin[v.r]:
+fn lasts(g: Gen, v: Value, pos: Pos) -> () | Error:
+  if g.ts.holds(v.ty) and g.origin.has(v.register):
+    for from in g.origin[v.register]:
       for o in from:
         if g.origins[o].brief:
           return fail("E105", pos, "this keeps a `" + g.origins[o].name + "` that ends with the statement; put that into a `let` first")
   ()
 
-fn stmts(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
+fn stmts(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> Value | Error:
   let n = g.fs[g.top].blocks.len()
   let start = (if n == 0 then [0] else g.fs[g.top].blocks)[max(n - 1, 0)]
   var all = emit.Uses(last: Map(), at: 0, tail: false, start: start)
@@ -817,7 +817,7 @@ fn declares(s: Stmt) -> Bool:
     ast.Let | ast.With | ast.WithValue | ast.Open -> true
     _ -> false
 
-fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
+fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> Value | Error:
   for i in 0..b.len():
     let u = g.fs[g.top].uses.len() - 1
     g.fs[g.top].uses[u].at = i
@@ -864,7 +864,7 @@ fn note_place(g: inout Gen, p: Prog, pos: Pos):
   return if pos.line < 1 or pos.file < 1 or p.files[pos.file].starts_with("std/")
   let at = g.at!(p, pos)
   g.o!("call $rt_test_at(l {at})")
-fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V | Error:
+fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> Value | Error:
   var v = stmt(g!, p, b, i, want)?
   let dead = g.fs[g.top].dead
   if not dead:
@@ -888,11 +888,11 @@ fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V 
     v = g.close!(from, v)
   v
 # An error may not disappear without a word. Only `send` may be called alone: when the channel is closed, nobody waits for the value.
-fn drops(g: Gen, v: V, w: Int, pos: Pos) -> () | Error:
+fn drops(g: Gen, v: Value, w: Int, pos: Pos) -> () | Error:
   return if w != DROP
-  let ms = g.ts.members(v.t)
+  let ms = g.ts.members(v.ty)
   if ms.any(m => not g.ts.fails(m)) and ms.any(m => m != NONE and g.ts.fails(m) and g.ts.all[m].id != "::ClosedErr"):
-    return fail("E139", pos, "this drops the error in `" + g.ts.show(v.t) + "`: pass it on with `?`, handle it with `match` or `else(e):`, or write `let _ = ...` if it does not matter")
+    return fail("E139", pos, "this drops the error in `" + g.ts.show(v.ty) + "`: pass it on with `?`, handle it with `match` or `else(e):`, or write `let _ = ...` if it does not matter")
   ()
 # In an editor, a variable whose declaration has an error is there all the same. Its type says that using it is no other error.
 fn missed(g: inout Gen, s: Stmt):
@@ -908,7 +908,7 @@ fn missed(g: inout Gen, s: Stmt):
       g.notes.no_giver = true
     g.fs[g.top].locals.push!(Local(name: n.s, mark: n.mark, addr: "0", t: NEVER))
 
-fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
+fn give_back(g: inout Gen, p: Prog, v: sink Value, pos: Pos) -> () | Error:
   let t = g.fs[g.top].ret
   let to = g.fs[g.top].back
   if to != "":
@@ -923,21 +923,21 @@ fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
   # A value without memory of its own may stand in memory that the cleanups free.
   let early = g.ts.agg(t) and not g.ts.heap(t)
   if early:
-    g.store!(t, x.r, "%ret")
+    g.store!(t, x.register, "%ret")
   g.cleanup!(0, x.life)
   if g.ts.agg(t):
     if not early:
-      g.store!(t, x.r, "%ret")
+      g.store!(t, x.register, "%ret")
     g.o!("ret")
   else if t == UNIT or t == NEVER:
     g.o!("ret")
   else:
-    g.o!("ret " + x.r)
+    g.o!("ret " + x.register)
   g.die!()
   ()
 
 # Ends the code of a `catch` with a value of type `t` for the code around it, at `to`.
-fn hand_over(g: inout Gen, p: Prog, v: sink V, t: Int, to: Str, code: Int, pos: Pos) -> () | Error:
+fn hand_over(g: inout Gen, p: Prog, v: sink Value, t: Int, to: Str, code: Int, pos: Pos) -> () | Error:
   let c = g.conv!(p, v, t, pos)?
   stays(g, c, g.fs[g.top].first, pos)?
   var x = outlive(g!, c, pos, "the `catch` does")?
@@ -945,16 +945,16 @@ fn hand_over(g: inout Gen, p: Prog, v: sink V, t: Int, to: Str, code: Int, pos: 
     x = g.copy!(x)
   let early = not g.ts.heap(t)
   if early:
-    g.store!(t, x.r, to)
+    g.store!(t, x.register, to)
   g.cleanup!(0, x.life)
   if not early:
-    g.store!(t, x.r, to)
+    g.store!(t, x.register, to)
   g.o!("ret {code}")
   g.die!()
   ()
 
 # The statement `b[k]`.
-fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
+fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> Value | Error:
   let s = b[k]
   let from = g.fs[g.top].cleanups.len()
   match s.kind:
@@ -996,7 +996,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
         block(g!, p, rules, DROP)?
       let c = expr_ty(g!, p, x.cond, BOOL)?
       let done = g.close!(from, c)
-      g.jnz!(done.r, body, end)
+      g.jnz!(done.register, body, end)
       g.place!(body)
       begin_loop(g!, end, top, before, locals, x.body)
       if rules.len() < x.body.len():
@@ -1037,10 +1037,10 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
         let c = x.value.kind
         if c is ast.Call and not c.args.is_empty():
           let n = expr_ty(g!, p, c.args[0].value, INT)?
-          most = n.r
+          most = n.register
         let made = new_scope(g!, p, x.name.s, "call $rt_scope_{kind}()")
         if most != "":
-          let tasks = g.l!("loadl " + made.r)
+          let tasks = g.l!("loadl " + made.register)
           let at = g.at!(p, x.value.pos)
           g.o!("call $rt_scope_most(l {tasks}, l {at}, l {most})")
         v = if t < 0 then made else g.conv!(p, made, t, x.value.pos)?
@@ -1050,13 +1050,13 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       else:
         # As what it is: a block would end the struct that it gives as a capability.
         var given = expr(g!, p, x.value, ANY)?
-        if t < 0 and g.ts.limited_cap(given.t) != "":
+        if t < 0 and g.ts.limited_cap(given.ty) != "":
           # What `limit` gives can only stand in for the capability that it limits.
-          t = g.ts.cap_of!(p, 0, g.ts.limited_cap(given.t), [])
-        if t < 0 and given.t != NEVER and g.ts.kind(given.t) != CAP and g.ts.kind(given.t) != CAPS:
-          let shown = g.ts.show(given.t)
-          return fail("E100", x.value.pos, if g.ts.kind(given.t) == STRUCT then "say which capability this `{shown}` stands in for, as in `with {x.name.s}: Capability = ...`" else "`with` needs a capability, not `{shown}`")
-        if g.ts.kind(given.t) == STRUCT:
+          t = g.ts.cap_of!(p, 0, g.ts.limited_cap(given.ty), [])
+        if t < 0 and given.ty != NEVER and g.ts.kind(given.ty) != CAP and g.ts.kind(given.ty) != CAPS:
+          let shown = g.ts.show(given.ty)
+          return fail("E100", x.value.pos, if g.ts.kind(given.ty) == STRUCT then "say which capability this `{shown}` stands in for, as in `with {x.name.s}: Capability = ...`" else "`with` needs a capability, not `{shown}`")
+        if g.ts.kind(given.ty) == STRUCT:
           # The struct lasts as long as the binding.
           lasts(g, given, x.value.pos)?
           declare(g!, Name(s: "with", mark: -1, pos: x.name.pos), given, from, false)
@@ -1097,7 +1097,7 @@ fn opened(g: inout Gen, p: Prog, n: Name) -> () | Error:
   g.fs[g.top].locals.push!(l)
   ()
 
-fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> V | Error:
+fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> Value | Error:
   let mixes = match l.value.kind:
     ast.If | ast.Match -> true
     b: ast.Bin -> b.op == "??"
@@ -1111,19 +1111,19 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
     None -> if l.other.is_empty() then untyped(g!, p, l.value)? else with_else(g!, p, l, ANY)?
   g.fs[g.top].mix = -1
   let mixed = replace(g.fs[g.top].mixed!, around)
-  return never() if v.t == NEVER
-  return fail("E105", l.value.pos, "an arena cannot be stored") if v.t == ARENA
+  return never() if v.ty == NEVER
+  return fail("E105", l.value.pos, "an arena cannot be stored") if v.ty == ARENA
   lasts(g, v, l.value.pos)?
-  if l.changes and (g.ts.scoped(v.t) or g.ts.holds(v.t)):
-    return fail("E105", l.value.pos, "`" + g.ts.show(v.t) + "` cannot be stored in a `var`")
+  if l.changes and (g.ts.scoped(v.ty) or g.ts.holds(v.ty)):
+    return fail("E105", l.value.pos, "`" + g.ts.show(v.ty) + "` cannot be stored in a `var`")
   if l.changes:
     v = own_of(g!, v, l.value)
-  else if v.shared != OWN and g.ts.heap(v.t) and gives_away(g, v, l.value) and (g.cleanup_at(v.life) >= from or is_kept(l.name, b[k + 1..])):
+  else if v.shared != OWN and g.ts.heap(v.ty) and gives_away(g, v, l.value) and (g.cleanup_at(v.life) >= from or is_kept(l.name, b[k + 1..])):
     v = own_of(g!, v, l.value)
   else if v.shared == VAR:
     v = settle(g!, v, l.value, walk.of_block(b[k + 1..]))
-  if g.ts.open(v.t):
-    g.opens.push!(emit.Opened(name: l.name.s, t: v.t, pos: l.value.pos))
+  if g.ts.open(v.ty):
+    g.opens.push!(emit.Opened(name: l.name.s, t: v.ty, pos: l.value.pos))
   let n = g.fs[g.top].locals.len()
   let life = v.life
   let said = if not l.changes and l.other.is_empty() then said_of(g, p, l.value) else ""
@@ -1141,7 +1141,7 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
   unit()
 
 # The value of a variable without a type. What `[]` and `Map()` hold may become clear later.
-fn untyped(g: inout Gen, p: Prog, e: Expr) -> V | Error:
+fn untyped(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
   let x = e.kind
   if x is ast.ListOf and x.items.is_empty():
     let want = g.ts.list!(g.ts.later!())
@@ -1158,7 +1158,7 @@ fn untyped(g: inout Gen, p: Prog, e: Expr) -> V | Error:
   expr(g!, p, e, ANY)
 
 # `let x = value else(why): ...` is a match with an arm for the value and one for everything else.
-fn with_else(g: inout Gen, p: Prog, l: ast.Let, want: Int) -> V | Error:
+fn with_else(g: inout Gen, p: Prog, l: ast.Let, want: Int) -> Value | Error:
   let e = l.other[0]
   let x = Name(s: "value", mark: -1, pos: l.value.pos)
   let why = e.name ?? Name(s: "_", pos: e.pos)
@@ -1169,25 +1169,25 @@ fn with_else(g: inout Gen, p: Prog, l: ast.Let, want: Int) -> V | Error:
 fn side(n: Name, kept: Bool, what: Str) -> ast.Pat:
   ast.Pat(kind: ast.Bind(name: n, ty: ast.Ty(kind: ast.Side(kept: kept, what: what))))
 # `a ?? b` in the same way
-fn with_default(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
+fn with_default(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> Value | Error:
   let x = Name(s: "value", mark: -1, pos: pos)
   let good = ast.Arm(pos: pos, pat: side(x, true, "??"), guard: None, body: Expr(pos: pos, kind: x), block: false)
   let other = ast.Arm(pos: pos, pat: ast.Pat(kind: ()), guard: None, body: b.sides[1], block: false, role: ast.DEFAULT)
   match_value(g!, p, ast.Match(of: [b.sides[0]], arms: [good, other]), want, pos)
 # `x is T`
-fn type_test(g: inout Gen, p: Prog, t: ast.TypeTest, pos: Pos) -> V | Error:
+fn type_test(g: inout Gen, p: Prog, t: ast.TypeTest, pos: Pos) -> Value | Error:
   let v = expr(g!, p, t.of[0], ANY)?
   let want = g.ty!(p, t.ty[0], pos)?
-  let ms = g.ts.members(v.t)
+  let ms = g.ts.members(v.ty)
   for m in g.ts.members(want):
     if not g.ts.any_same(ms, m):
-      return fail("E100", pos, "the value is `{g.ts.show(v.t)}`, which is never `{g.ts.show(m)}`")
+      return fail("E100", pos, "the value is `{g.ts.show(v.ty)}`, which is never `{g.ts.show(m)}`")
   return fail("E102", pos, "the value is always `{g.ts.show(want)}`") if without(g, ms, g.ts.members(want)).is_empty()
-  let tag = g.l!("loadl " + v.r)
+  let tag = g.l!("loadl " + v.register)
   let found = g.ts.members(want)
   let c = has_tag(g!, tag, found)
   let r = g.l!("extuw {c}")
-  V(t: BOOL, r: r)
+  Value(ty: BOOL, register: r)
 
 fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
   let t = place_type(g!, p, a.target)?
@@ -1199,18 +1199,18 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
     let vs = parts_of(g!, p, text.parts)?
     return () if vs.len() < text.parts.len()
     let l = owned(g!, p, a.target, ixs)?
-    if l.mutable and vs.all v => v.t == STR or v.t == INT:
+    if l.mutable and vs.all v => v.ty == STR or v.ty == INT:
       # One text or number after the other: where its bytes are and how many, or the number and -1
       let all = g.slot!(16 * vs.len())
       for i in 0..vs.len():
         let at = g.add!(all, 16 * i)
         let n = g.add!(all, 16 * i + 8)
-        if vs[i].t == INT:
-          g.store_int!(vs[i].r, at)
+        if vs[i].ty == INT:
+          g.store_int!(vs[i].register, at)
           g.store_int!("-1", n)
         else:
-          let from = g.l!("loadl " + vs[i].r)
-          let count = g.length!(vs[i].r)
+          let from = g.l!("loadl " + vs[i].register)
+          let count = g.length!(vs[i].register)
           g.store_int!(from, at)
           g.store_int!(count, n)
       g.o!("call $rt_str_add(l {l.addr}, l {all}, l {vs.len()})")
@@ -1218,7 +1218,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
     if l.mutable:
       g.show_begin!()
       for v in vs:
-        g.show!(v.t, v.r, false)
+        g.show!(v.ty, v.register, false)
       g.o!("call $rt_show_add(l {l.addr})")
       return ()
   # `distance *= 2`
@@ -1233,7 +1233,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
         let n = g.fs[g.top].moved.len()
         g.fs[g.top].moved.swap!(i, n - 1)
         g.fs[g.top].moved.pop!()
-    else if v.shared != OWN and v.t != STR and g.ts.heap(v.t):
+    else if v.shared != OWN and v.ty != STR and g.ts.heap(v.ty):
       # A copy of what the target is in, such as `n.kids.value[0] = n`, has to be made before the change.
       if in_arc(g!, p, a.target):
         v = own_of(g!, v, a.value)
@@ -1244,14 +1244,14 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
       None -> fail("E104", pos, "this cannot change")
   if a.op != "=":
     if a.op == "+=" and t == STR:
-      g.o!("call $rt_str_append(l {l.addr}, l {v.r})")
+      g.o!("call $rt_str_append(l {l.addr}, l {v.register})")
       return ()
     let old = g.read!(l)
     let new = arith(g!, p, a.op[0..a.op.len() - 1], old, v, pos)?
     v = g.conv!(p, new, t, pos)?
   if t == STR and v.shared != OWN and l.row == "" and not l.counted and is_part_of(a.value, a.target):
     # `rest = rest[5..]` only moves the start.
-    g.o!("call $rt_str_cut(l {l.addr}, l {v.r})")
+    g.o!("call $rt_str_cut(l {l.addr}, l {v.register})")
     return ()
   write(g!, p, l, v, a.value)
 # Whether `e` is `place[a..b]`, for a place without indexes
@@ -1345,12 +1345,12 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   if l.share == VAR or gives:
     var v = g.read!(l)
     # A list that nothing uses afterwards can give its items away.
-    if gives and v.shared != OWN and g.ts.heap(v.t) and gives_away(g, v, x.items):
+    if gives and v.shared != OWN and g.ts.heap(v.ty) and gives_away(g, v, x.items):
       v = own_of(g!, v, x.items)
     # Loop over a copy when something may change the list meanwhile.
     if v.shared == VAR:
       v = settle(g!, v, x.items, walk.of_block(x.body))
-    l.addr = v.r
+    l.addr = v.register
     l.share = v.shared
     l.life = v.tied()
     l.whole = v.whole
@@ -1419,19 +1419,19 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
   let s = both(g!, p, b.sides[0], b.sides[1], ANY, true)?
   let lo = s[0]
   let hi = s[1]
-  return fail("E100", x.items.pos, "a range needs integers") if not g.ts.is_int(lo.t)
-  let sign = if g.ts.all[lo.t].flag then "s" else "u"
+  return fail("E100", x.items.pos, "a range needs integers") if not g.ts.is_int(lo.ty)
+  let sign = if g.ts.all[lo.ty].flag then "s" else "u"
   # Test before the first round and step only when another round follows, so the last value cannot overflow.
   let open = b.op == ".."
   let cmp = if open then "lt" else "le"
-  g.store_int!(lo.r, k)
-  let c = g.op!("w", "c{sign}{cmp}l {lo.r}, {hi.r}")
+  g.store_int!(lo.register, k)
+  let c = g.op!("w", "c{sign}{cmp}l {lo.register}, {hi.register}")
   let rules = invariants(g, x.body)
   let after = if rules.is_empty() then end else g.label!()
   g.jnz!(c, body, after)
   g.place!(body)
   let i = g.l!("loadl " + k)
-  bind_value(g!, x.name, V(t: lo.t, r: i))
+  bind_value(g!, x.name, Value(ty: lo.ty, register: i))
   let moved = g.fs[g.top].moved
   g.leads = rules.len()
   begin_loop(g!, end, next, moved, mark, x.body)
@@ -1441,7 +1441,7 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
   g.place!(next)
   debug.go_back(g!, place)
   let j = g.l!("loadl " + k)
-  let last = if open then g.l!("sub {hi.r}, 1") else hi.r
+  let last = if open then g.l!("sub {hi.register}, 1") else hi.register
   g.store_int!(g.l!("add {j}, 1"), k)
   g.jnz!(g.op!("w", "c{sign}ltl {j}, {last}"), body, after)
   emit.cut(g.fs[g.top].locals!, mark)
@@ -1450,9 +1450,9 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
     g.place!(after)
     if not open:
       let some = g.label!()
-      g.jnz!(g.op!("w", "ceql {hi.r}, {if sign == "s" then "9223372036854775807" else "-1"}"), end, some)
+      g.jnz!(g.op!("w", "ceql {hi.register}, {if sign == "s" then "9223372036854775807" else "-1"}"), end, some)
       g.place!(some)
-    bind_value(g!, x.name, V(t: lo.t, r: g.l!("loadl " + k)))
+    bind_value(g!, x.name, Value(ty: lo.ty, register: g.l!("loadl " + k)))
     g.leads = rules.len()
     block(g!, p, rules, DROP)?
     emit.cut(g.fs[g.top].locals!, mark)
@@ -1461,27 +1461,27 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
   ()
 
 # The values of two operands. A bare number takes its type from the other side. With `strict` the types must agree.
-fn both(g: inout Gen, p: Prog, a: Expr, b: Expr, w: Int, strict: Bool) -> [V] | Error:
+fn both(g: inout Gen, p: Prog, a: Expr, b: Expr, w: Int, strict: Bool) -> [Value] | Error:
   if walk.is_lit(a) and not walk.is_lit(b):
     let y = expr(g!, p, b, w)?
-    let x = expr(g!, p, a, y.t)?
-    return [g.conv!(p, x, y.t, a.pos)?, y] if strict
+    let x = expr(g!, p, a, y.ty)?
+    return [g.conv!(p, x, y.ty, a.pos)?, y] if strict
     return [x, y]
   let x = expr(g!, p, a, w)?
-  let y = expr(g!, p, b, x.t)?
-  return [x, g.conv!(p, y, x.t, b.pos)?] if strict
+  let y = expr(g!, p, b, x.ty)?
+  return [x, g.conv!(p, y, x.ty, b.pos)?] if strict
   [x, y]
 
 # ------------------------------------------------------------- expressions
 
 # `w` is the type that the surrounding code wants, or ANY or DROP. The value may still have another type.
-fn expr(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
+fn expr(g: inout Gen, p: Prog, e: Expr, w: Int) -> Value | Error:
   let known = if w >= 0 and g.ts.kind(w) == LATER then ANY else w
   let v = value(g!, p, e, known)?
   return never() if g.fs[g.top].dead
-  return unsettled(g, v.t, e.pos) if g.ts.kind(v.t) == LATER
+  return unsettled(g, v.ty, e.pos) if g.ts.kind(v.ty) == LATER
   if g.notes.all_values and not is_made(e):
-    g.notes.value_at!(ends_at(e), v.t)
+    g.notes.value_at!(ends_at(e), v.ty)
   v
 # Whether this is a name that only the compiler uses, such as the one for the value in `let x = f() else:`
 fn is_made(e: Expr) -> Bool:
@@ -1499,9 +1499,9 @@ fn ends_at(e: Expr) -> Pos:
 # For uses that need to know a type that later code settles
 fn unsettled(g: Gen, t: Int, pos: Pos) -> Error:
   fail("E113", pos, "nothing before this says what `" + g.ts.show(t) + "` holds; give the variable a type")
-fn expr_ty(g: inout Gen, p: Prog, e: Expr, t: Int) -> V | Error:
+fn expr_ty(g: inout Gen, p: Prog, e: Expr, t: Int) -> Value | Error:
   let v = expr(g!, p, e, t)?
-  if g.ts.kind(t) == CAP and g.ts.kind(v.t) == STRUCT:
+  if g.ts.kind(t) == CAP and g.ts.kind(v.ty) == STRUCT:
     let n = walk.root(e)
     if n is Name:
       let level = g.top
@@ -1510,7 +1510,7 @@ fn expr_ty(g: inout Gen, p: Prog, e: Expr, t: Int) -> V | Error:
   g.conv!(p, v, t, e.pos)
 
 # A struct as the capability `t` that it implements: a list of functions that get the struct's address
-fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
+fn implemented(g: inout Gen, p: Prog, v: Value, t: Int, pos: Pos) -> Value | Error:
   if not g.ts.all[t].limits.is_empty():
     # The struct implements the capability itself, and the limits of the type go around that.
     let id = str(g.ts.all[t].id)
@@ -1519,17 +1519,17 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
     return g.project!(p, whole, t)
   let ops = cap_ops(g!, p, t)?
   var rets: [Int] = []
-  let syms = impl_of(g!, p, v.t, t, ops, pos, rets!)?
+  let syms = impl_of(g!, p, v.ty, t, ops, pos, rets!)?
   let rec = g.slot!(8 + 8 * ops.len())
-  g.store_int!(g.at_home!(v.t, v.r), rec)
-  let limit = limit_name(g, v.t)
+  g.store_int!(g.at_home!(v.ty, v.register), rec)
+  let limit = limit_name(g, v.ty)
   if limit != "":
     g.uses_limit!(limit)
-  let uses = g.sources!(v.t, v.r)
+  let uses = g.sources!(v.ty, v.register)
   for k in 0..ops.len():
-    let code = if limit == "" then thunk(g!, p, syms[k], ops[k], v.t, rets[k])? else limit_fn(limit, ops[k].name)
+    let code = if limit == "" then thunk(g!, p, syms[k], ops[k], v.ty, rets[k])? else limit_fn(limit, ops[k].name)
     g.store_int!(code, g.add!(rec, 8 + 8 * k))
-    if g.ts.holds(v.t):
+    if g.ts.holds(v.ty):
       if reader.any(ops[k].params) x => g.ts.holds(x.t):
         g.valued.set!(syms[k], pos)
       else:
@@ -1537,7 +1537,7 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
           g.passed.set!(syms[k], [])
         g.passed[syms[k]].push!(emit.Passed(caps: [uses], pos: pos))
   let brief = v.shared == OWN and v.life > 0
-  let o = g.new_origin!(emit.Origin(kind: emit.From.Handler, scope: false, name: g.ts.show(v.t), uses: uses, brief: brief))
+  let o = g.new_origin!(emit.Origin(kind: emit.From.Handler, scope: false, name: g.ts.show(v.ty), uses: uses, brief: brief))
   g.origin.set!(rec, [[o]])
   g.val(t, rec, v.reg)
 fn limit_fn(name: Str, op: Str) -> Str:
@@ -1560,7 +1560,7 @@ fn limit_funs(g: inout Gen, p: Prog, name: Str) -> () | Error:
 
 # `fs.limit(read: "data/**")` makes one of the prelude's structs, which works as a capability. -1 as the type of the result means that
 # this is no such call.
-fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) -> V | Error:
+fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) -> Value | Error:
   let short = m.name == "stdin" or m.name == "stdout" or m.name == "stderr"
   return NO_METHOD if m.name != "limit" and not (short and given.is_empty())
   let t = limit_type(g!, p, m.of[0])?
@@ -1619,7 +1619,7 @@ fn said(e: Expr, id: Str) -> Str:
   let n = e.kind
   if n is Name then n.s else types.snake(id[2..])
 # `ffi.limit(lib: "sqlite")` only changes the type.
-fn c_limit(g: inout Gen, p: Prog, of: Expr, t: Int, given: [ast.Arg], pos: Pos) -> V | Error:
+fn c_limit(g: inout Gen, p: Prog, of: Expr, t: Int, given: [ast.Arg], pos: Pos) -> Value | Error:
   var ls = []
   for a in given:
     var rs = []
@@ -1636,7 +1636,7 @@ fn c_limit(g: inout Gen, p: Prog, of: Expr, t: Int, given: [ast.Arg], pos: Pos) 
   return fail("E134", pos, "this needs {more}, which `{g.ts.show(t)}` does not allow") if more != ""
   let to = g.ts.with_limits!(t, made)
   var v = expr(g!, p, of, t)?
-  v.t = to
+  v.ty = to
   v
 fn system(pos: Pos, name: Str) -> Expr:
   Expr(pos: pos, kind: Name(s: name, mark: prog.SYSTEM, pos: pos))
@@ -1787,13 +1787,13 @@ fn wider(g: inout Gen, p: Prog, sym: Str, o: Op, name: Str, own: Int, ret: Int) 
     let c = g.class(ret)
     r = g.op!(c, "call {sym}({[me, ..ps].join(", ")})")
   # What the result owns goes on to the caller as it is.
-  let v = g.conv!(p, V(t: ret, r: r), o.ret, Pos())?
-  g.store!(o.ret, v.r, "%ret")
+  let v = g.conv!(p, Value(ty: ret, register: r), o.ret, Pos())?
+  g.store!(o.ret, v.register, "%ret")
   g.o!("ret")
   g.finish!(name, ["l %env", "l %ret", ..ps].join(", "), o.ret)
   ()
 
-fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
+fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> Value | Error:
   # What can stop the program or be stepped into says where it is, if the statement has more than one line.
   let place = match e.kind:
     ast.Call | ast.Index | ast.Bin | ast.Chain | ast.Try -> debug.part(g!, p, e.pos)
@@ -1801,15 +1801,15 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   let v = value_of(g!, p, e, w)?
   debug.go_back(g!, place)
   v
-fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
+fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> Value | Error:
   match e.kind:
     () -> unit()
-    b: Bool -> V(t: BOOL, r: if b then "1" else "0")
+    b: Bool -> Value(ty: BOOL, register: if b then "1" else "0")
     n: ast.Num -> number(g!, n.text, w, e.pos)
-    c: ast.Chr -> V(t: CHAR, r: str(first_char(reader.unescape(c.text))))
+    c: ast.Chr -> Value(ty: CHAR, register: str(first_char(reader.unescape(c.text))))
     t: ast.Text:
       let r = g.str_const!(reader.unescape(t.text))
-      V(t: STR, r: r)
+      Value(ty: STR, register: r)
     j: ast.Joined -> joined(g!, p, j.parts)
     ast.MacroUse -> panic("the parser expands macros")
     n: Name -> if n.mark == prog.OPEN then asked(g!, p, n, ast.LET, w) else name(g!, p, n, e)
@@ -1850,12 +1850,12 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     c: ast.Catch -> catch_value(g!, p, c, w, e.pos)
 
 # The values in a text. There are fewer than parts if one never comes.
-fn parts_of(g: inout Gen, p: Prog, parts: [Expr]) -> [V] | Error:
+fn parts_of(g: inout Gen, p: Prog, parts: [Expr]) -> [Value] | Error:
   exclusive(g!, parts.map(walk.of), [])?
   var vs = []
   for x in parts:
     let v = expr(g!, p, x, ANY)?
-    return vs if v.t == NEVER
+    return vs if v.ty == NEVER
     vs.push!(v)
   g.leave_call!()
   vs
@@ -1866,12 +1866,12 @@ fn is_path(e: Expr) -> Bool:
     m: ast.Member -> is_path(m.of[0])
     _ -> false
 # The parts of a text, each as `str` shows it.
-fn joined(g: inout Gen, p: Prog, parts: [Expr]) -> V | Error:
+fn joined(g: inout Gen, p: Prog, parts: [Expr]) -> Value | Error:
   let vs = parts_of(g!, p, parts)?
   return never() if vs.len() < parts.len()
   g.show_begin!()
   for v in vs:
-    g.show!(v.t, v.r, false)
+    g.show!(v.ty, v.register, false)
   let s = g.slot!(24)
   g.o!("call $rt_show_end(l {s})")
   let v = g.val(STR, s, 0)
@@ -1886,32 +1886,32 @@ fn first_char(s: Str) -> Int:
     c = c << 6 | Int(s[i]) & 0x3f
   c
 
-fn unary(g: inout Gen, p: Prog, u: ast.Un, w: Int, pos: Pos) -> V | Error:
+fn unary(g: inout Gen, p: Prog, u: ast.Un, w: Int, pos: Pos) -> Value | Error:
   let a = u.of[0]
   match u.op:
     "not":
       let v = expr_ty(g!, p, a, BOOL)?
-      let r = g.l!("xor {v.r}, 1")
-      V(t: BOOL, r: r)
+      let r = g.l!("xor {v.register}, 1")
+      Value(ty: BOOL, register: r)
     "neg":
       let n = a.kind
       return number(g!, "-" + n.text, w, pos) if n is ast.Num
       let v = expr(g!, p, a, w)?
-      let t = g.ts.bare(v.t)
+      let t = g.ts.bare(v.ty)
       if not g.ts.is_int(t) and t != DURATION and not g.float(t):
-        return fail("E100", pos, "`-` needs a number, not `" + g.ts.show(v.t) + "`" + g.value_hint(v.t))
-      var x = V(t: v.t, r: "")
-      x.r = if g.float(t) then g.op!(emit.class_of(t), "neg " + v.r) else checked(g!, p, t, "sub", U8('_'), "0", v.r, pos)?.r
+        return fail("E100", pos, "`-` needs a number, not `" + g.ts.show(v.ty) + "`" + g.value_hint(v.ty))
+      var x = Value(ty: v.ty, register: "")
+      x.register = if g.float(t) then g.op!(emit.class_of(t), "neg " + v.register) else checked(g!, p, t, "sub", U8('_'), "0", v.register, pos)?.register
       x
     "~":
       let v = expr(g!, p, a, w)?
-      return fail("E100", pos, "`~` needs an integer, not `" + g.ts.show(v.t) + "`") if not g.ts.is_int(v.t)
-      let r = g.wrap!(v.t, g.l!("xor {v.r}, -1"))
-      V(t: v.t, r: r)
+      return fail("E100", pos, "`~` needs an integer, not `" + g.ts.show(v.ty) + "`") if not g.ts.is_int(v.ty)
+      let r = g.wrap!(v.ty, g.l!("xor {v.register}, -1"))
+      Value(ty: v.ty, register: r)
     _:
       fail("E104", pos, "`!` marks an argument that a call changes")
 
-fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
+fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> Value | Error:
   return joined_lists(g!, p, xs, w, pos) if xs.any(is_all_of)
   var lists = []
   if w >= 0:
@@ -1929,7 +1929,7 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
     if x is Still:
       let d = g.data!()
       g.out += "data {d} = align 8 {{ {cells(x.words)} }}\n"
-      return V(t: x.t, r: d, shared: FIXED, still: if no_lists(g, g.ts.part(x.t, 0)) then x.t else -1)
+      return Value(ty: x.t, register: d, shared: FIXED, still: if no_lists(g, g.ts.part(x.t, 0)) then x.t else -1)
   exclusive(g!, xs.map(walk.of), [])?
   var vs = []
   for x in xs:
@@ -1938,9 +1938,9 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
       v = expr_ty(g!, p, x, et)?
     else:
       v = expr(g!, p, x, ANY)?
-      et = list_for(g, lists, v.t)
+      et = list_for(g, lists, v.ty)
       if et < 0:
-        et = v.t
+        et = v.ty
       else:
         v = g.conv!(p, v, et, x.pos)?
     et = g.ts.real(et)
@@ -1962,7 +1962,7 @@ fn is_all_of(e: Expr) -> Bool:
   let x = e.kind
   x is ast.Un and x.op == ".."
 # `[a, ..xs, b]` is a block: a variable with `[a]`, then `append!(xs)` and `push!(b)`, and the variable as its value.
-fn joined_lists(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
+fn joined_lists(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> Value | Error:
   var lists: [Int] = []
   if w >= 0:
     lists = g.ts.members(w).filter m => g.ts.kind(m) == LIST
@@ -2044,7 +2044,7 @@ fn still_number(g: inout Gen, text: Str, w: Int, pos: Pos) -> Still?:
     return Still(t: k, words: [Word(n: float_bits(f, k == SINGLE, text.starts_with("-")))])
   let v = number(g!, text, w, pos) else:
     return None
-  Still(t: v.t, words: [Word(n: cimport.bits(cimport.num(v.r.parse_int() ?? 0)))])
+  Still(t: v.ty, words: [Word(n: cimport.bits(cimport.num(v.register.parse_int() ?? 0)))])
 
 fn still_const(g: inout Gen, p: Prog, n: Name) -> Still?:
   return Still(t: NONE, words: []) if n.s == "None"
@@ -2165,16 +2165,16 @@ fn list_for(g: Gen, lists: [Int], t: Int) -> Int:
   lists[0]
 
 # Stores values one after the other, and gives their region.
-fn place_all(g: inout Gen, vs: [V], t: Int, at: Str, size: Int) -> Int:
+fn place_all(g: inout Gen, vs: [Value], t: Int, at: Str, size: Int) -> Int:
   var reg = 0
   for i in 0..vs.len():
     g.take!(vs[i])
-    g.store!(t, vs[i].r, g.add!(at, i * size))
+    g.store!(t, vs[i].register, g.add!(at, i * size))
     reg = max(reg, vs[i].reg)
   reg
 
 # `[a, b]` where an array is expected.
-fn array(g: inout Gen, p: Prog, t: Int, xs: [Expr], pos: Pos) -> V | Error:
+fn array(g: inout Gen, p: Prog, t: Int, xs: [Expr], pos: Pos) -> Value | Error:
   let e = g.ts.part(t, 0)
   let n = g.ts.all[t].n
   if xs.len() != n:
@@ -2196,7 +2196,7 @@ fn array(g: inout Gen, p: Prog, t: Int, xs: [Expr], pos: Pos) -> V | Error:
 
 struct Branch:
   body: Str
-  v: V
+  v: Value
   dead: Bool
   after: Str  # the label behind it
   slots: [Str]
@@ -2218,8 +2218,8 @@ fn fork(g: inout Gen) -> Fork:
   let slots = replace(g.fs[g.top].slots!, [])
   Fork(pre: pre, place: g.fs[g.top].place, cleanups: g.fs[g.top].cleanups, moved: moved, after: moved, slots: slots)
 # Ends one alternative. The code since the last call belongs to it.
-fn end_branch(g: inout Gen, x: inout Fork, value: sink V, w: Int, after: Str):
-  let dead = g.fs[g.top].dead or value.t == NEVER
+fn end_branch(g: inout Gen, x: inout Fork, value: sink Value, w: Int, after: Str):
+  let dead = g.fs[g.top].dead or value.ty == NEVER
   var v = if w == DROP and not dead then unit() else value
   v = g.close!(x.cleanups.len(), v)
   if not dead:
@@ -2231,7 +2231,7 @@ fn end_branch(g: inout Gen, x: inout Fork, value: sink V, w: Int, after: Str):
   x.done.push!(Branch(body: body, v: v, dead: dead, after: after, slots: slots))
   debug.go_back(g!, x.place)
   g.fs[g.top].dead = false
-fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V | Error:
+fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> Value | Error:
   g.fs[g.top].moved = x.after
   var t = w
   # The result is a borrow only if no branch has a value of its own.
@@ -2243,7 +2243,7 @@ fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V |
   for d in x.done:
     if not d.dead:
       all_dead = false
-      ts.push!(d.v.t)
+      ts.push!(d.v.ty)
       fresh = fresh or d.v.shared == OWN and d.v.life > 0
       shared = max(shared, d.v.shared)
       life = max(life, d.v.life)
@@ -2268,8 +2268,8 @@ fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V |
       marks(g!, "begin", d.slots)
     g.fs[g.top].body += d.body
     if not d.dead and not empty:
-      if g.fs[g.top].mixed.on and d.v.t == STR and t != STR and d.v.shared == OWN and d.v.life > 0:
-        g.o!("call $rt_str_leave(l {d.v.r})")
+      if g.fs[g.top].mixed.on and d.v.ty == STR and t != STR and d.v.shared == OWN and d.v.life > 0:
+        g.o!("call $rt_str_leave(l {d.v.register})")
       var v = g.conv!(p, d.v, t, pos)?
       var borrows = false
       if fresh and v.shared != OWN:
@@ -2283,7 +2283,7 @@ fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V |
             copies.note(g!, v, x.of[i])
           v = g.copy!(v)
       reg = max(reg, v.reg)
-      g.store!(t, v.r, slot)
+      g.store!(t, v.register, slot)
       if borrows:
         g.store_int!("0", g.add!(slot, 16))
     if share and not d.dead:
@@ -2324,7 +2324,7 @@ fn chooses_last(b: [Stmt]) -> Bool:
   return false if b.len() != 1
   let e = b[0].kind
   e is Expr and chooses(e)
-fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
+fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> Value | Error:
   let mix = takes_mix(g!, want)
   let from = g.fs[g.top].cleanups.len()
   let tail = ends(g!, false)
@@ -2339,7 +2339,7 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   let yes = g.label!()
   let no = g.label!()
   let end = g.label!()
-  g.jnz!(c.r, yes, no)
+  g.jnz!(c.register, yes, no)
   g.place!(yes)
   var x = fork(g!)
   x.mix = mix
@@ -2406,7 +2406,7 @@ fn narrow_by(g: inout Gen, p: Prog, cond: Expr, yes: Bool, us: [Use]) -> () | Er
         let v = variable(g!, p, n)?
         let t = g.union!(p, ms)
         var x = if g.ts.kind(t) == UNION then v else payload(g!, v, t)
-        x.t = t
+        x.ty = t
         x.whole = false
         bind_value(g!, n, x)
         ()
@@ -2432,7 +2432,7 @@ fn digits(s: Str) -> Digits:
     d.n = d.n * base + x
   d
 
-fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
+fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> Value | Error:
   let whole = literal.replace("_", "").replace("ns", "")
   let neg = whole.starts_with("-")
   let s = whole[(if neg then 1 else 0)..]
@@ -2442,7 +2442,7 @@ fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
       return fail("E115", pos, "this number does not fit")
     # A constant cannot always be an operand, so give it a register.
     let r = g.op!(emit.class_of(t), "copy " + str(float_bits(v, t == SINGLE, neg)))
-    return V(t: t, r: r)
+    return Value(ty: t, register: r)
   let d = digits(s)
   let bits = g.ts.all[t].n
   let signed = g.ts.all[t].flag
@@ -2454,7 +2454,7 @@ fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
   else if neg:
     most = 0
   return fail("E115", pos, whole + " does not fit in `" + g.ts.show(t) + "`") if not d.fits or d.n > most
-  V(t: t, r: written_int(cimport.signed(neg, d.n)))
+  Value(ty: t, register: written_int(cimport.signed(neg, d.n)))
 
 # The type of a number where `w` is expected
 fn number_kind(g: Gen, s: Str, w: Int) -> Int:
@@ -2501,15 +2501,15 @@ fn float_bits(x: F64, single: Bool, neg: Bool) -> U64:
 
 # ---- names as values
 
-fn variable(g: inout Gen, p: Prog, n: Name) -> V | Error:
+fn variable(g: inout Gen, p: Prog, n: Name) -> Value | Error:
   name(g!, p, n, Expr(pos: n.pos, kind: n))
-fn name(g: inout Gen, p: Prog, n: Name, e: Expr) -> V | Error:
+fn name(g: inout Gen, p: Prog, n: Name, e: Expr) -> Value | Error:
   let l = local_of(g!, n)?
   if l.found():
     return fail("E105", n.pos, "the arena `{n.s}` only works as `in: {n.s}`") if l.t == ARENA
     let place = loc(g!, p, e)?
     return g.read!(place)
-  return V(t: NONE, r: "0") if n.s == "None"
+  return Value(ty: NONE, register: "0") if n.s == "None"
   let x = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
     # An editor has a name without letters where something could not be read.
     return fail(if n.s == "" then "" else "E101", n.pos, no_name(n.s))
@@ -2536,7 +2536,7 @@ fn no_name(s: Str) -> Str:
   "no variable or function named `{s}`" + hint
 
 # An error without fields and a name of an `enum` are written like a constant.
-fn bare_error(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V | Error:
+fn bare_error(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> Value | Error:
   let s = p.structs[at]
   if s.whole >= 0:
     # The value has the type of the whole `enum`, so that a variable can change to another name.
@@ -2569,7 +2569,7 @@ fn in_group(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
     return fail("E101", m.of[0].pos, "no `{m.name}` in this type, only " + names.map(x => "`{x}`").join(", "))
   # Anything else with a dot is the member of a module.
   if found.name.contains(".") then n else none
-fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
+fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> Value | Error:
   let fake = fake_of(g!, p, m)?
   return expr(g!, p, fake, ANY) if not fake.kind is ()
   let one = in_group(g!, p, m)?
@@ -2587,7 +2587,7 @@ fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
   fail("E101", e.pos, "no value named `{m.name}` in that module")
 
 # The function `at` of module `m` as a value.
-fn fun_value(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V | Error:
+fn fun_value(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> Value | Error:
   let fun = p.funs[at]
   return fail("E113", pos, "`{name}` is generic, so it cannot be used as a value") if not fun.generics.is_empty()
   let env = Env(module: m)
@@ -2613,10 +2613,10 @@ fn fun_value(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V |
   g.store_int!("0", g.add!(s, 8))
   g.code.set!(s, sym)
   let t = g.ts.function!(modes, parts)
-  V(t: t, r: s)
+  Value(ty: t, register: s)
 
 # Constants are evaluated where they are used, seeing only their own module. `want` is a type or -1, and `key` names the constant.
-fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty?, e: Expr, want: Int, key: Str) -> V | Error:
+fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty?, e: Expr, want: Int, key: Str) -> Value | Error:
   return fail("E116", e.pos, "this constant depends on itself") if g.busy.contains(key)
   g.busy.push!(key)
   let around = aside(g!, m)
@@ -2653,19 +2653,19 @@ fn back(g: inout Gen, a: sink Aside):
   g.fs[top].firsts = a.firsts
   g.fs[top].uses = a.uses
   g.fs[top].captures = a.captures
-fn constant_in(g: inout Gen, p: Prog, ty: ast.Ty?, e: Expr, want: Int) -> V | Error:
+fn constant_in(g: inout Gen, p: Prog, ty: ast.Ty?, e: Expr, want: Int) -> Value | Error:
   return expr_ty(g!, p, e, want) if want >= 0
   return expr_ty(g!, p, e, g.ty!(p, ty, e.pos)?) if ty is ast.Ty
   expr(g!, p, e, ANY)
-fn const_value(g: inout Gen, p: Prog, m: Int, at: Int) -> V | Error:
+fn const_value(g: inout Gen, p: Prog, m: Int, at: Int) -> Value | Error:
   let c = p.consts[at]
   if calls(c.value) and not g.at_once:
     match computed(g!, p, m, at):
       None -> ()
-      v: V | Error:
+      v: Value | Error:
         return v
   let v = constant(g!, p, m, c.ty, c.value, -1, "const " + str(at))?
-  if g.ts.holds_chan(v.t):
+  if g.ts.holds_chan(v.ty):
     return fail("E116", c.value.pos, "each use of a constant gives a value of its own, so it cannot hold a channel or a lock")
   v
 # Whether an expression calls something, or is one that may. A name with a capital letter makes a value.
@@ -2682,7 +2682,7 @@ fn calls(e: Expr) -> Bool:
     _ -> true
 # The value of a constant that takes functions of Water to compute, or None for one without them. The first time, it becomes a function of its own,
 # and the output is a program that runs it. The second time, the result is known.
-fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
+fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> Value | None | Error:
   let key = "const " + str(at)
   if g.results.has(key):
     let r = g.results[key]
@@ -2696,15 +2696,15 @@ fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
   fx.closed = "a constant"
   g.push_fx!(fx)
   let v = constant_in(g!, p, c.ty, c.value, -1)?
-  let made = if v.t == NEVER then UNIT else v.t
+  let made = if v.ty == NEVER then UNIT else v.ty
   if not g.fs[g.top].dead:
     let x = g.own!(v)
-    let early = g.ts.size(x.t) > 0 and not g.ts.heap(x.t)
+    let early = g.ts.size(x.ty) > 0 and not g.ts.heap(x.ty)
     if early:
-      g.store!(x.t, x.r, "%out")
+      g.store!(x.ty, x.register, "%out")
     g.cleanup!(0, x.life)
-    if g.ts.size(x.t) > 0 and not early:
-      g.store!(x.t, x.r, "%out")
+    if g.ts.size(x.ty) > 0 and not early:
+      g.store!(x.ty, x.register, "%out")
     g.o!("ret")
   g.finish!(sym, "l %out", UNIT)
   g.busy.pop!()
@@ -2725,7 +2725,7 @@ fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
   let s = g.slot!(n)
   g.o!("call {sym}(l {s})")
   let r = g.load!(made, s)
-  g.temp!(V(t: made, r: r))
+  g.temp!(Value(ty: made, register: r))
 
 # ---- compile time
 
@@ -2757,7 +2757,7 @@ fn head(out: inout [U8], kind: Int, n: ast.Node, len: Int):
     emit.put_int(out!, x, 4)
 
 # Builds a syntax tree at run time from a template in the program's data.
-fn quoted(g: inout Gen, p: Prog, q: ast.Quote) -> V | Error:
+fn quoted(g: inout Gen, p: Prog, q: ast.Quote) -> Value | Error:
   let slot = g.slot!(8 * q.holes.len())
   var vs = []
   for h in q.holes:
@@ -2766,34 +2766,34 @@ fn quoted(g: inout Gen, p: Prog, q: ast.Quote) -> V | Error:
     let v = vs[i]
     let many = q.holes[i].many
     let pos = q.holes[i].value.pos
-    var r = v.r
+    var r = v.register
     if many:
-      if g.ts.kind(v.t) != LIST or g.ts.part(v.t, 0) != AST:
-        return fail("E100", pos, "`$..` inserts a `[Ast]`, not `" + g.ts.show(v.t) + "`")
-    else if v.t != AST:
+      if g.ts.kind(v.ty) != LIST or g.ts.part(v.ty, 0) != AST:
+        return fail("E100", pos, "`$..` inserts a `[Ast]`, not `" + g.ts.show(v.ty) + "`")
+    else if v.ty != AST:
       var from = ""
-      if g.ts.is_int(v.t):
+      if g.ts.is_int(v.ty):
         from = "int"
-      else if v.t == BOOL:
+      else if v.ty == BOOL:
         from = "bool"
-      else if v.t == STR:
+      else if v.ty == STR:
         from = "str"
       else:
-        return fail("E100", pos, "`$` inserts an `Ast`, `Int`, `Bool` or `Str`, not `" + g.ts.show(v.t) + "`")
-      r = g.l!("call $rt_ast_{from}(l {v.r})")
+        return fail("E100", pos, "`$` inserts an `Ast`, `Int`, `Bool` or `Str`, not `" + g.ts.show(v.ty) + "`")
+      r = g.l!("call $rt_ast_{from}(l {v.register})")
     g.store_int!(r, g.add!(slot, 8 * i))
   var bytes = []
   var hole = 0
   encode(q.tree[0], hole!, bytes!)
   let d = g.text!(bytes.text())
   let r = g.l!("call $rt_quote(l {d}, l {slot})")
-  V(t: AST, r: r)
+  Value(ty: AST, register: r)
 
 fn takes(n: Int, args: [ast.Arg], what: Str, pos: Pos) -> () | Error:
   return fail("E118", pos, "`{what}` takes " + str(n) + " argument(s)") if args.len() != n
   ()
 
-fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
+fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> Value | Error:
   let kind = match m:
     "block" -> 10
     "group" -> 11
@@ -2805,18 +2805,18 @@ fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | E
     takes(1, args, "Ast." + m, pos)?
     let t = g.ts.list!(AST)
     let v = expr_ty(g!, p, args[0].value, t)?
-    let r = g.l!("call $rt_ast_list(l " + str(kind) + ", l " + v.r + ")")
-    return V(t: AST, r: r)
+    let r = g.l!("call $rt_ast_list(l " + str(kind) + ", l " + v.register + ")")
+    return Value(ty: AST, register: r)
   match m:
     "expand":
       takes(1, args, "Ast." + m, pos)?
       let a = expr_ty(g!, p, args[0].value, AST)?
-      let r = g.l!("call $rt_ast_expand(l {a.r})")
-      V(t: AST, r: r)
+      let r = g.l!("call $rt_ast_expand(l {a.register})")
+      Value(ty: AST, register: r)
     "resolve":
       takes(1, args, "Ast." + m, pos)?
       let a = expr_ty(g!, p, args[0].value, AST)?
-      maybe_ast(g!, p, "call $rt_ast_resolve(l {a.r})", pos)
+      maybe_ast(g!, p, "call $rt_ast_resolve(l {a.register})", pos)
     "ident":
       var at_call = "0"
       if args.len() == 2 and args[1].label == "ctx":
@@ -2827,8 +2827,8 @@ fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | E
         return fail("E118", pos, "write `Ast.ident(name)` or `Ast.ident(name, ctx: call_site)`")
       let v = expr_ty(g!, p, args[0].value, STR)?
       let at = g.at!(p, pos)
-      let r = g.l!("call $rt_ast_ident(l {at}, l {v.r}, l {at_call})")
-      V(t: AST, r: r)
+      let r = g.l!("call $rt_ast_ident(l {at}, l {v.register}, l {at_call})")
+      Value(ty: AST, register: r)
     "error":
       let inside = args.len() == 3 and args[2].label == "at"
       return fail("E118", pos, "write `Ast.error(tree, message)` or `Ast.error(tree, message, at: 3)`") if args.len() != 2 and not inside
@@ -2837,16 +2837,16 @@ fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | E
       if inside:
         let i = expr_ty(g!, p, args[2].value, INT)?
         let at = g.at!(p, pos)
-        g.o!("call $rt_ast_error_at(l {at}, l {a.r}, l {b.r}, l {i.r})")
+        g.o!("call $rt_ast_error_at(l {at}, l {a.register}, l {b.register}, l {i.register})")
       else:
-        g.o!("call $rt_ast_error(l {a.r}, l {b.r})")
+        g.o!("call $rt_ast_error(l {a.register}, l {b.register})")
       g.o!("hlt")
       g.die!()
       never()
     _ -> fail("E101", pos, "`Ast` has no function `{m}`")
 
 # A tree that the runtime gives, or `None` for 0
-fn maybe_ast(g: inout Gen, p: Prog, call: Str, pos: Pos) -> V | Error:
+fn maybe_ast(g: inout Gen, p: Prog, call: Str, pos: Pos) -> Value | Error:
   let r = g.l!(call)
   let ut = g.union!(p, [AST, NONE])
   let yes = g.label!()
@@ -2855,23 +2855,23 @@ fn maybe_ast(g: inout Gen, p: Prog, call: Str, pos: Pos) -> V | Error:
   g.jnz!(g.op!("w", "cnel {r}, 0"), yes, no)
   g.place!(yes)
   var both = fork(g!)
-  end_branch(g!, both!, V(t: AST, r: r), ut, no)
-  end_branch(g!, both!, V(t: NONE, r: "0"), ut, "")
+  end_branch(g!, both!, Value(ty: AST, register: r), ut, no)
+  end_branch(g!, both!, Value(ty: NONE, register: "0"), ut, "")
   merge(g!, p, both, end, ut, pos)
-fn ast_method(g: inout Gen, p: Prog, a: Str, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
+fn ast_method(g: inout Gen, p: Prog, a: Str, m: Str, args: [ast.Arg], pos: Pos) -> Value | Error:
   takes(if m == "at" then 1 else 0, args, m, pos)?
   let at = g.at!(p, pos)
   match m:
     "len":
       let r = g.l!("call $rt_ast_len(l {a})")
-      V(t: INT, r: r)
+      Value(ty: INT, register: r)
     "at":
       let i = expr_ty(g!, p, args[0].value, INT)?
-      let r = g.l!("call $rt_ast_at(l {at}, l {a}, l {i.r})")
-      V(t: AST, r: r)
+      let r = g.l!("call $rt_ast_at(l {at}, l {a}, l {i.register})")
+      Value(ty: AST, register: r)
     "block":
       let r = g.l!("call $rt_ast_block(l {at}, l {a})")
-      V(t: AST, r: r)
+      Value(ty: AST, register: r)
     "groups":
       let s = g.slot!(24)
       g.o!("call $rt_ast_groups(l {s}, l {at}, l {a})")
@@ -2880,16 +2880,16 @@ fn ast_method(g: inout Gen, p: Prog, a: Str, m: Str, args: [ast.Arg], pos: Pos) 
     "kind":
       let s = g.slot!(24)
       g.o!("call $rt_ast_kind(l {s}, l {a})")
-      V(t: STR, r: s)
+      Value(ty: STR, register: s)
     "type":
       maybe_ast(g!, p, "call $rt_ast_type(l {a})", pos)
     "text":
       let s = g.slot!(24)
       g.o!("call $rt_ast_text(l {s}, l {at}, l {a})")
-      g.temp!(V(t: STR, r: s))
+      g.temp!(Value(ty: STR, register: s))
     _ -> fail("E101", pos, "`Ast` has no function `{m}`")
 
-fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
+fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> Value | Error:
   return fail("E100", pos, "`fields_of` needs a struct, not `" + g.ts.show(t) + "`") if g.ts.kind(t) != STRUCT
   let fs = g.ts.all[t].fields
   for k in 0..fs.len():
@@ -2911,7 +2911,7 @@ fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
 # ---- operators
 
 # With only one bound, the end of the list is the other one.
-fn slice(g: inout Gen, p: Prog, of: Expr, op: Str, bounds: [Expr], pos: Pos) -> V | Error:
+fn slice(g: inout Gen, p: Prog, of: Expr, op: Str, bounds: [Expr], pos: Pos) -> Value | Error:
   let open = bounds.len() == 1
   # A variable is looked up after the bounds, because they may run code that moves the list.
   var ixs = first_indexes(g!, p, of)?
@@ -2925,9 +2925,9 @@ fn slice(g: inout Gen, p: Prog, of: Expr, op: Str, bounds: [Expr], pos: Pos) -> 
       l = kept(g!, l, of, x)
   let lo = position(g!, p, bounds[0])?
   var hi = if open then lo else position(g!, p, bounds[1])?
-  let end = hi.r
+  let end = hi.register
   if op == "..=":
-    hi.r = g.l!("add {hi.r}, 1")
+    hi.register = g.l!("add {hi.register}, 1")
   if moves:
     var next = 0
     l = loc_at(g!, p, of, ixs, next!)?
@@ -2938,49 +2938,49 @@ fn slice(g: inout Gen, p: Prog, of: Expr, op: Str, bounds: [Expr], pos: Pos) -> 
   let size = if kind == LIST then g.ts.size((if kind == LIST then g.ts.all[l.t].parts else [UNIT])[0]) else 1
   let n = g.length!(l.addr)
   if open:
-    hi.r = n
-  var fine = g.op!("w", "culel {lo.r}, {hi.r}")
+    hi.register = n
+  var fine = g.op!("w", "culel {lo.register}, {hi.register}")
   if not open:
-    let below = g.op!("w", "culel {hi.r}, {n}")
+    let below = g.op!("w", "culel {hi.register}, {n}")
     fine = g.op!("w", "and {fine}, {below}")
   let ok = g.unless!(fine)
-  sum_fits(g!, lo.r)
+  sum_fits(g!, lo.register)
   sum_fits(g!, end)
   let at = g.at!(p, pos)
-  g.o!("call $rt_bad_slice(l {at}, l {lo.r}, l {hi.r}, l {n})")
+  g.o!("call $rt_bad_slice(l {at}, l {lo.register}, l {hi.register}, l {n})")
   g.o!("hlt")
   g.place!(ok)
-  let q = g.element!(l.addr, lo.r, size)
-  let len = g.l!("sub {hi.r}, {lo.r}")
+  let q = g.element!(l.addr, lo.register, size)
+  let len = g.l!("sub {hi.register}, {lo.register}")
   let s = g.slot!(24)
   g.list_head!(s, q, len)
   let v = g.lent(l.t, s, l.reg, max(l.share, FIXED), l.life, false)
   return g.own!(v) if l.lent == CHANGES
   v
 
-fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
+fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> Value | Error:
   let o = b.op
   return with_default(g!, p, b, want, pos) if o == "??"
   if o == "and" or o == "or":
     let s = g.slot!(8)
     let x = expr_ty(g!, p, b.sides[0], BOOL)?
     let from = g.fs[g.top].cleanups.len()
-    g.store_int!(x.r, s)
+    g.store_int!(x.register, s)
     let more = g.label!()
     let end = g.label!()
-    if o == "and" then g.jnz!(x.r, more, end) else g.jnz!(x.r, end, more)
+    if o == "and" then g.jnz!(x.register, more, end) else g.jnz!(x.register, end, more)
     g.place!(more)
     let mark = g.fs[g.top].locals.len()
     narrow(g!, p, b.sides[0], o == "and", walk.of(b.sides[1]))?
     let y = expr_ty(g!, p, b.sides[1], BOOL)?
     emit.cut(g.fs[g.top].locals!, mark)
     let z = g.close!(from, y)
-    g.store_int!(z.r, s)
+    g.store_int!(z.register, s)
     g.jmp!(end)
     g.place!(end)
     g.fs[g.top].dead = false
     let r = g.l!("loadl " + s)
-    return V(t: BOOL, r: r)
+    return Value(ty: BOOL, register: r)
   return fail("E100", pos, "a range only works in `for` and in an index") if o.starts_with("..")
   if o == "+":
     let left = b.sides[0].kind
@@ -2990,43 +2990,43 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
   let s = both(g!, p, b.sides[0], b.sides[1], w, false)?
   let x = s[0]
   let y = s[1]
-  return never() if x.t == NEVER or y.t == NEVER
+  return never() if x.ty == NEVER or y.ty == NEVER
   return arith(g!, p, o, x, y, pos) if not compares
   let z = alike(g!, p, s, pos)?
   compare(g!, o, z[0], z[1], pos)
 
 # Two values to compare, as one type
-fn alike(g: inout Gen, p: Prog, s: [V], pos: Pos) -> [V] | Error:
-  return [s[0], g.conv!(p, s[1], s[0].t, pos)?] if g.ts.kind(s[0].t) == UNION or g.ts.all[s[0].t].wraps and g.ts.kind(s[1].t) != UNION
-  [g.conv!(p, s[0], s[1].t, pos)?, s[1]]
+fn alike(g: inout Gen, p: Prog, s: [Value], pos: Pos) -> [Value] | Error:
+  return [s[0], g.conv!(p, s[1], s[0].ty, pos)?] if g.ts.kind(s[0].ty) == UNION or g.ts.all[s[0].ty].wraps and g.ts.kind(s[1].ty) != UNION
+  [g.conv!(p, s[0], s[1].ty, pos)?, s[1]]
 
 # The comparison `i` of `a < b < c`, whose sides have the values `s`, and those after it if it is true
-fn chained(g: inout Gen, p: Prog, c: ast.Chain, i: Int, s: [V], pos: Pos) -> V | Error:
-  return never() if s[0].t == NEVER or s[1].t == NEVER
+fn chained(g: inout Gen, p: Prog, c: ast.Chain, i: Int, s: [Value], pos: Pos) -> Value | Error:
+  return never() if s[0].ty == NEVER or s[1].ty == NEVER
   let z = alike(g!, p, s, pos)?
   let x = compare(g!, c.ops[i], z[0], z[1], pos)?
   return x if i + 1 == c.ops.len()
   let out = g.slot!(8)
   let from = g.fs[g.top].cleanups.len()
-  g.store_int!(x.r, out)
+  g.store_int!(x.register, out)
   let more = g.label!()
   let end = g.label!()
-  g.jnz!(x.r, more, end)
+  g.jnz!(x.register, more, end)
   g.place!(more)
   let next = next_pair(g!, p, c, i, s[1])?
   let y = chained(g!, p, c, i + 1, next, pos)?
   let v = g.close!(from, y)
-  g.store_int!(v.r, out)
+  g.store_int!(v.register, out)
   g.jmp!(end)
   g.place!(end)
   g.fs[g.top].dead = false
   let r = g.l!("loadl " + out)
-  V(t: BOOL, r: r)
+  Value(ty: BOOL, register: r)
 # Both sides of the comparison after `i`. `x` is the left one, which does not run again. If there were only bare numbers up to here, the
 # next side says what type they have.
-fn next_pair(g: inout Gen, p: Prog, c: ast.Chain, i: Int, x: V) -> [V] | Error:
+fn next_pair(g: inout Gen, p: Prog, c: ast.Chain, i: Int, x: Value) -> [Value] | Error:
   return both(g!, p, c.sides[i + 1], c.sides[i + 2], ANY, false) if c.sides[0..i + 2].all(walk.is_lit)
-  [x, expr(g!, p, c.sides[i + 2], x.t)?]
+  [x, expr(g!, p, c.sides[i + 2], x.ty)?]
 
 # Whether a text without values, or with them, is one of the parts of `a + "/" + b`. Then all of them have to be texts.
 fn is_text(e: Expr) -> Bool:
@@ -3045,26 +3045,26 @@ fn parts_added(e: Expr, pos: Pos, parts: inout [Expr], at: inout [Pos]):
     parts.push!(e)
     at.push!(pos)
 # Three or more texts in a row become one at once.
-fn joined_sum(g: inout Gen, p: Prog, b: ast.Bin, pos: Pos) -> V | Error:
+fn joined_sum(g: inout Gen, p: Prog, b: ast.Bin, pos: Pos) -> Value | Error:
   var parts: [Expr] = []
   var at: [Pos] = []
   parts_added(b.sides[0], pos, parts!, at!)
   parts.push!(b.sides[1])
   at.push!(pos)
   exclusive(g!, parts.map(walk.of), [])?
-  var vs: [V] = []
+  var vs: [Value] = []
   for i in 0..parts.len():
     let v = expr(g!, p, parts[i], STR)?
-    if v.t == NEVER:
+    if v.ty == NEVER:
       g.leave_call!()
       return never()
-    if i > 0 and not g.ts.same(vs[0].t, v.t) or i + 1 == parts.len() and v.t != STR:
+    if i > 0 and not g.ts.same(vs[0].ty, v.ty) or i + 1 == parts.len() and v.ty != STR:
       return arith(g!, p, "+", vs[0], v, at[i])
     vs.push!(v)
   g.leave_call!()
   let all = g.slot!(8 * vs.len())
   for i in 0..vs.len():
-    g.store_int!(vs[i].r, g.add!(all, 8 * i))
+    g.store_int!(vs[i].register, g.add!(all, 8 * i))
   let s = g.slot!(24)
   g.o!("call $rt_str_join(l {s}, l {all}, l {vs.len()})")
   let out = g.val(STR, s, 0)
@@ -3077,7 +3077,7 @@ fn joined_sum(g: inout Gen, p: Prog, b: ast.Bin, pos: Pos) -> V | Error:
 #       result = false
 #       break
 #   result
-fn each(g: inout Gen, p: Prog, x: ast.Each, w: Int, pos: Pos) -> V | Error:
+fn each(g: inout Gen, p: Prog, x: ast.Each, w: Int, pos: Pos) -> Value | Error:
   let name = Name(s: "result {g.id!()}", mark: -1, pos: pos)
   let result = Expr(pos: pos, kind: name)
   let first = Expr(pos: pos, kind: x.all)
@@ -3097,9 +3097,9 @@ fn is_comparison(o: Str) -> Bool:
     "==" | "!=" | "<" | "<=" | ">" | ">=" -> true
     _ -> false
 
-fn compare(g: inout Gen, o: Str, x: V, y: V, pos: Pos) -> V | Error:
+fn compare(g: inout Gen, o: Str, x: Value, y: Value, pos: Pos) -> Value | Error:
   let eq = o == "==" or o == "!="
-  let t = g.ts.bare(x.t)
+  let t = g.ts.bare(x.ty)
   let name = match o:
     "==" -> "eq"
     "!=" -> "ne"
@@ -3109,57 +3109,57 @@ fn compare(g: inout Gen, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     _ -> "ge"
   var r = ""
   if g.float(t):
-    r = g.flag!("c{name}{emit.class_of(t)} {x.r}, {y.r}")
+    r = g.flag!("c{name}{emit.class_of(t)} {x.register}, {y.register}")
   else if g.ts.is_int(t) or t == DURATION or t == CHAR or t == BOOL:
     let sign = if eq then "" else (if g.ts.all[t].flag then "s" else "u")
-    r = g.flag!("c{sign}{name}l {x.r}, {y.r}")
+    r = g.flag!("c{sign}{name}l {x.register}, {y.register}")
   else if t == STR and not eq:
-    let c = g.l!("call $rt_str_cmp(l {x.r}, l {y.r})")
+    let c = g.l!("call $rt_str_cmp(l {x.register}, l {y.register})")
     r = g.flag!("cs{name}l {c}, 0")
   else if eq and (t == AST or g.ts.can_compare(t)):
     if t == AST:
-      r = g.l!("call $rt_ast_eq(l {x.r}, l {y.r})")
+      r = g.l!("call $rt_ast_eq(l {x.register}, l {y.register})")
     else if t == UNIT:
       r = "1"
     else:
       let h = g.helper!("eq", t)
-      r = g.l!("call {h}(l {x.r}, l {y.r})")
+      r = g.l!("call {h}(l {x.register}, l {y.register})")
     if o == "!=":
       r = g.l!("xor {r}, 1")
   else:
-    return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.t) + "`" + g.value_hint(x.t))
-  V(t: BOOL, r: r)
+    return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.ty) + "`" + g.value_hint(x.ty))
+  Value(ty: BOOL, register: r)
 
-fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
+fn arith(g: inout Gen, p: Prog, o: Str, x: Value, y: Value, pos: Pos) -> Value | Error:
   for v in [x, y]:
-    if g.ts.is_cap(v.t) or g.ts.show(v.t).starts_with("limited "):
-      let side = if v.r == x.r then "left" else "right"
-      return fail("E100", pos, "`{o}` needs values, but its {side} side is a capability (`" + g.ts.show(v.t) + "`). Call one of its functions there")
-  return arith_new(g!, p, o, x, y, pos) if g.ts.all[x.t].wraps or g.ts.all[y.t].wraps
-  if x.t == DURATION or y.t == DURATION:
+    if g.ts.is_cap(v.ty) or g.ts.show(v.ty).starts_with("limited "):
+      let side = if v.register == x.register then "left" else "right"
+      return fail("E100", pos, "`{o}` needs values, but its {side} side is a capability (`" + g.ts.show(v.ty) + "`). Call one of its functions there")
+  return arith_new(g!, p, o, x, y, pos) if g.ts.all[x.ty].wraps or g.ts.all[y.ty].wraps
+  if x.ty == DURATION or y.ty == DURATION:
     let gives = match o:
-      "+" | "-" | "%" | "+%" | "-%" if x.t == y.t -> DURATION
-      "*" if x.t == INT or y.t == INT -> DURATION
-      "/" if y.t == INT -> DURATION
-      "/" if x.t == y.t -> INT
+      "+" | "-" | "%" | "+%" | "-%" if x.ty == y.ty -> DURATION
+      "*" if x.ty == INT or y.ty == INT -> DURATION
+      "/" if y.ty == INT -> DURATION
+      "/" if x.ty == y.ty -> INT
       _ -> ANY
-    let hint = if x.t == y.t then "" else if o == "+" or o == "-" then "; " + types.TO_TIME else ""
-    return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`" + hint) if gives == ANY
-    let v = arith(g!, p, o, V(t: INT, r: x.r), V(t: INT, r: y.r), pos)?
-    return V(t: gives, r: v.r)
-  if o == ">>" and g.ts.kind(x.t) == SIMD and not g.ts.all[x.t].flag and g.ts.is_int(g.ts.part(x.t, 0)) and y.t == INT:
+    let hint = if x.ty == y.ty then "" else if o == "+" or o == "-" then "; " + types.TO_TIME else ""
+    return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.ty) + "` and `" + g.ts.show(y.ty) + "`" + hint) if gives == ANY
+    let v = arith(g!, p, o, Value(ty: INT, register: x.register), Value(ty: INT, register: y.register), pos)?
+    return Value(ty: gives, register: v.register)
+  if o == ">>" and g.ts.kind(x.ty) == SIMD and not g.ts.all[x.ty].flag and g.ts.is_int(g.ts.part(x.ty, 0)) and y.ty == INT:
     # The same count for each lane
-    let e = g.ts.part(x.t, 0)
-    can_shift(g!, p, e, y.r, pos)?
-    let v = g.vec!(x.r)
-    return g.vec_value!(x.t, g.op!("v", (if g.ts.all[e].flag then "vsar." else "vshr.") + g.ts.lane(x.t) + " {v}, {y.r}"))
-  if not g.ts.same(x.t, y.t):
-    return fail("E100", pos, "`{o}` needs two values of one type, not `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`")
-  let t = x.t
+    let e = g.ts.part(x.ty, 0)
+    can_shift(g!, p, e, y.register, pos)?
+    let v = g.vec!(x.register)
+    return g.vec_value!(x.ty, g.op!("v", (if g.ts.all[e].flag then "vsar." else "vshr.") + g.ts.lane(x.ty) + " {v}, {y.register}"))
+  if not g.ts.same(x.ty, y.ty):
+    return fail("E100", pos, "`{o}` needs two values of one type, not `" + g.ts.show(x.ty) + "` and `" + g.ts.show(y.ty) + "`")
+  let t = x.ty
   if t == STR and o == "+":
     let s = g.slot!(24)
-    g.o!("call $rt_str_concat(l {s}, l {x.r}, l {y.r})")
-    return g.temp!(V(t: STR, r: s))
+    g.o!("call $rt_str_concat(l {s}, l {x.register}, l {y.register})")
+    return g.temp!(Value(ty: STR, register: s))
   let refused = fail("E100", pos, "`{o}` does not work on `" + g.ts.show(t) + "`")
   let class = emit.class_of(t)
   let float = g.float(t)
@@ -3181,8 +3181,8 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     return refused if op == ""
     if op.ends_with("."):
       op += g.ts.lane(t)
-    let a = g.vec!(x.r)
-    let b = g.vec!(y.r)
+    let a = g.vec!(x.register)
+    let b = g.vec!(y.register)
     return g.vec_value!(t, g.op!("v", "{op} {a}, {b}"))
   let wraps = o == "+%" or o == "-%" or o == "*%"
   let op = match o:
@@ -3199,9 +3199,9 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
   let logic = o == "&" or o == "|" or o == "^"
   let bits = logic or wraps or o == "<<" or o == ">>" or o == "%"
   return refused if not whole and not (float and not bits) and not (t == BOOL and logic)
-  return checked(g!, p, t, op, o[0], x.r, y.r, pos) if whole and (o == "+" or o == "-" or o == "*")
+  return checked(g!, p, t, op, o[0], x.register, y.register, pos) if whole and (o == "+" or o == "-" or o == "*")
   let divides = whole and (o == "/" or o == "%")
-  var by = y.r
+  var by = y.register
   if divides:
     let ok = g.label!()
     let bad = g.label!()
@@ -3219,20 +3219,20 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
       by = g.l!("add {by}, {two}")
     else if wide:
       let one = g.op!("w", "ceql {by}, -1")
-      let least = g.op!("w", "ceql {x.r}, -9223372036854775808")
+      let least = g.op!("w", "ceql {x.register}, -9223372036854775808")
       let bad = g.op!("w", "and {one}, {least}")
-      stop_if(g!, p, bad, "$rt_overflow", ", l 47, l 3, l {x.r}, l -1", pos)
+      stop_if(g!, p, bad, "$rt_overflow", ", l 47, l 3, l {x.register}, l -1", pos)
   if o == "<<" or o == ">>":
     can_shift(g!, p, t, by, pos)?
-  var r = g.op!(class, "{op} {x.r}, {by}")
+  var r = g.op!(class, "{op} {x.register}, {by}")
   if o == "/" and signed and g.ts.all[t].n < 64:
     # Only the smallest number divided by -1 does not fit.
     let most = largest(g, t)
     let bad = g.op!("w", "csgtl {r}, {most}")
-    stop_if(g!, p, bad, "$rt_overflow", ", l 47, l {int_kind(g, t)}, l {x.r}, l {by}", pos)
+    stop_if(g!, p, bad, "$rt_overflow", ", l 47, l {int_kind(g, t)}, l {x.register}, l {by}", pos)
   else if op == "shl" or wraps:
     r = g.wrap!(t, r)
-  V(t: t, r: r)
+  Value(ty: t, register: r)
 
 # Checks how far an integer of type `t` is shifted.
 fn can_shift(g: inout Gen, p: Prog, t: Int, by: Str, pos: Pos) -> () | Error:
@@ -3248,26 +3248,26 @@ fn can_shift(g: inout Gen, p: Prog, t: Int, by: Str, pos: Pos) -> () | Error:
 
 # The same if at least one of the types is made with `new`. If that is from a number, two values of the type can be added, and one can be
 # multiplied with a plain number. The quotient of two is a plain number. For a `Duration`, the plain number is an `Int`.
-fn arith_new(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
-  let a = g.ts.bare(x.t)
-  let b = g.ts.bare(y.t)
-  let same = g.ts.same(x.t, y.t)
-  let of = if g.ts.all[x.t].wraps then a else b
+fn arith_new(g: inout Gen, p: Prog, o: Str, x: Value, y: Value, pos: Pos) -> Value | Error:
+  let a = g.ts.bare(x.ty)
+  let b = g.ts.bare(y.ty)
+  let same = g.ts.same(x.ty, y.ty)
+  let of = if g.ts.all[x.ty].wraps then a else b
   let number = g.ts.is_int(of) or g.float(of) or of == DURATION
   let plain = if of == DURATION then INT else of
   let gives = match o:
-    "+" | "-" | "%" | "+%" | "-%" if number and same -> x.t
-    "*" if number and x.t == plain -> y.t
-    "*" | "/" if number and y.t == plain -> x.t
+    "+" | "-" | "%" | "+%" | "-%" if number and same -> x.ty
+    "*" if number and x.ty == plain -> y.ty
+    "*" | "/" if number and y.ty == plain -> x.ty
     "/" if number and same -> plain
     _ -> ANY
   if gives == ANY:
-    let one = if g.ts.all[x.t].wraps then x.t else y.t
-    let made = if one == x.t then g.new_hint(y, one) else g.new_hint(x, one)
+    let one = if g.ts.all[x.ty].wraps then x.ty else y.ty
+    let made = if one == x.ty then g.new_hint(y, one) else g.new_hint(x, one)
     let hint = if number and not same and (o == "+" or o == "-") then made else g.value_hint(one)
-    return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.t) + "`" + (if same then "" else " and `" + g.ts.show(y.t) + "`") + hint)
-  let v = arith(g!, p, o, V(t: a, r: x.r), V(t: b, r: y.r), pos)?
-  V(t: gives, r: v.r)
+    return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.ty) + "`" + (if same then "" else " and `" + g.ts.show(y.ty) + "`") + hint)
+  let v = arith(g!, p, o, Value(ty: a, register: x.register), Value(ty: b, register: y.register), pos)?
+  Value(ty: gives, register: v.register)
 
 # ------------------------------------------------------------- integers that fit
 
@@ -3298,15 +3298,15 @@ fn int_kind(g: Gen, t: Int) -> Int:
   if i.flag then size else size + 4
 
 # The same, and the program stops if the result does not fit. `sign` is `+`, `-`, `*`, or `_` for `-y`.
-fn checked(g: inout Gen, p: Prog, t: Int, op: Str, sign: U8, x: Str, y: Str, pos: Pos) -> V | Error:
+fn checked(g: inout Gen, p: Prog, t: Int, op: Str, sign: U8, x: Str, y: Str, pos: Pos) -> Value | Error:
   if not x.starts_with("%") and not y.starts_with("%"):
     let r = known_result(g, t, op, x, y) else:
       let what = if sign == U8('_') then "-(" + shown_int(g, t, y) + ")" else shown_int(g, t, x) + " " + str(Char(sign)) + " " + shown_int(g, t, y)
       return fail("E115", pos, what + " does not fit in `" + g.ts.show(t) + "`")
-    return V(t: t, r: r)
+    return Value(ty: t, register: r)
   let e = exact(g!, t, op, x, y)
   stop_if(g!, p, e.bad, "$rt_overflow", ", l {Int(sign)}, l {int_kind(g, t)}, l {x}, l {y}", pos)
-  V(t: t, r: e.r)
+  Value(ty: t, register: e.r)
 fn stop_if(g: inout Gen, p: Prog, bad: Str, how: Str, args: Str, pos: Pos):
   let ok = g.label!()
   let stop = g.label!()
@@ -3350,35 +3350,35 @@ fn holds(g: Gen, t: Int, n: cimport.Num) -> Bool:
   g.ts.all[t].flag and n.n <= largest(g, t) + 1
 
 # An integer or a character as another integer type or a character. The program stops if the number is not in its range.
-fn resized(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
-  let from = g.ts.all[v.t]
+fn resized(g: inout Gen, p: Prog, v: Value, t: Int, pos: Pos) -> Value | Error:
+  let from = g.ts.all[v.ty]
   let to = g.ts.all[t]
-  if not v.r.starts_with("%"):
-    return V(t: t, r: v.r) if holds(g, t, int_of(g, v.t, v.r))
-    return fail("E115", pos, shown_int(g, v.t, v.r) + " does not fit in `" + g.ts.show(t) + "`")
+  if not v.register.starts_with("%"):
+    return Value(ty: t, register: v.register) if holds(g, t, int_of(g, v.ty, v.register))
+    return fail("E115", pos, shown_int(g, v.ty, v.register) + " does not fit in `" + g.ts.show(t) + "`")
   let signed = from.kind == INTEGER and from.flag
-  let size = if v.t == BOOL then 1 else if v.t == CHAR then 21 else from.n
+  let size = if v.ty == BOOL then 1 else if v.ty == CHAR then 21 else from.n
   if size <= 32:
-    g.small.set!(v.r, true)
+    g.small.set!(v.register, true)
   let room = if t == CHAR then 20 else if to.flag then to.n - 1 else to.n
-  return V(t: t, r: v.r) if t == v.t or (if signed then to.kind == INTEGER and to.flag and size <= to.n else size <= room)
+  return Value(ty: t, register: v.register) if t == v.ty or (if signed then to.kind == INTEGER and to.flag and size <= to.n else size <= room)
   let bad = if signed and to.kind == INTEGER and to.flag:
-    let low = g.wrap!(t, v.r)
-    g.op!("w", "cnel {low}, {v.r}")
+    let low = g.wrap!(t, v.register)
+    g.op!("w", "cnel {low}, {v.register}")
   else:
     # A negative number is a very large one here.
     let most = as_signed(largest(g, t))
-    if most < 0 then g.op!("w", "csltl {v.r}, 0") else g.op!("w", "cugtl {v.r}, {most}")
-  stop_if(g!, p, bad, "$rt_unfit", ", l {int_kind(g, t)}, l {int_kind(g, v.t)}, l {v.r}", pos)
-  V(t: t, r: v.r)
+    if most < 0 then g.op!("w", "csltl {v.register}, 0") else g.op!("w", "cugtl {v.register}, {most}")
+  stop_if(g!, p, bad, "$rt_unfit", ", l {int_kind(g, t)}, l {int_kind(g, v.ty)}, l {v.register}", pos)
+  Value(ty: t, register: v.register)
 
 # Code at the top of a session of `water i`, which is a function without a result
 const INPUT = "an input"
-fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
+fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> Value | Error:
   var v = expr(g!, p, a, ANY)?
-  return v if v.t == NEVER
-  let ts = sides(g, v.t, "?", pos)?
-  let fails = g.ts.side(v.t, false)
+  return v if v.ty == NEVER
+  let ts = sides(g, v.ty, "?", pos)?
+  let fails = g.ts.side(v.ty, false)
   let kept = g.union!(p, ts)
   if v.shared != OWN and g.ts.heap(kept):
     if gives_away(g, v, a):
@@ -3389,11 +3389,11 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   let task = g.fs[g.top].closed == "" and g.fs[g.top].outer is emit.Outer.Task and ret == UNIT and g.fs.any(f => f.closed == "a test")
   if g.fs[g.top].closed == "a test" or g.fs[g.top].closed == INPUT or task:
     # An error makes the test or the input fail.
-    let tag = g.l!("loadl " + v.r)
+    let tag = g.l!("loadl " + v.register)
     let ok = g.unless!(has_tag(g!, tag, ts))
     g.show_begin!()
     g.show_lit!("error: ")
-    let inner = if g.ts.kind(rest) == UNION then v.r else payload(g!, v, rest).r
+    let inner = if g.ts.kind(rest) == UNION then v.register else payload(g!, v, rest).register
     g.show_inner!(rest, inner)
     if g.fs[g.top].closed == INPUT:
       g.o!("call $rt_show_eprint()")
@@ -3408,13 +3408,13 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   return fail("E112", pos, "`?` does not work in " + g.fs[g.top].closed + "; use `match`") if g.fs[g.top].closed != ""
   if not g.fits_in(rest, ret):
     return fail("E100", pos, "`?` can return `" + g.ts.show(rest) + "` here, but the function returns `" + g.ts.show(ret) + "`")
-  let tag = g.l!("loadl " + v.r)
+  let tag = g.l!("loadl " + v.register)
   let c = has_tag(g!, tag, ts)
   let ok = g.unless!(c)
   # Unions of any shape keep the tag first and the payload at 8, so the bytes can be reread as `rest`.
   var why = v
   if g.ts.kind(rest) == UNION:
-    why.t = rest
+    why.ty = rest
   else:
     why = payload(g!, v, rest)
   # `fs.read(path, in: scratch)?` may build its error in the arena, so `?` copies the error out.
@@ -3429,11 +3429,11 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   kept_part(g!, v, ts, kept)
 # `catch run()` and `catch:`. The code becomes a function of its own, which reaches the variables around it as a handler does and says how
 # it ended. The runtime calls it, and comes back here after a crash as well.
-fn catch_value(g: inout Gen, p: Prog, c: ast.Catch, want: Int, pos: Pos) -> V | Error:
+fn catch_value(g: inout Gen, p: Prog, c: ast.Catch, want: Int, pos: Pos) -> Value | Error:
   for u in walk.of_block(c.body):
     if u.change and is_local(g!, u.name)?:
       return fail("E104", u.name.pos, "`{u.name.s}` is from outside this `catch`, so it cannot change here: a crash could leave it half changed. Let the `catch` give the new value")
-  let most = if c.limit.is_empty() then "" else expr_ty(g!, p, c.limit[0], INT)?.r
+  let most = if c.limit.is_empty() then "" else expr_ty(g!, p, c.limit[0], INT)?.register
   let other = not c.other.is_empty()
   var w = want
   if not other:
@@ -3454,8 +3454,8 @@ fn catch_value(g: inout Gen, p: Prog, c: ast.Catch, want: Int, pos: Pos) -> V | 
   g.push_fx!(fx)
   debug.begin(g!, p, sym, debug.inner(g), pos)
   let v = block(g!, p, c.body, w)?
-  let ends = v.t != NEVER
-  let t = if w == DROP then UNIT else if w == ANY then v.t else w
+  let ends = v.ty != NEVER
+  let t = if w == DROP then UNIT else if w == ANY then v.ty else w
   if not g.fs[g.top].dead:
     if t == ARENA or g.ts.is_cap(t) or g.ts.scoped(t):
       return fail("E105", pos, "a `catch` cannot give `{g.ts.show(t)}`")
@@ -3539,18 +3539,18 @@ fn catch_value(g: inout Gen, p: Prog, c: ast.Catch, want: Int, pos: Pos) -> V | 
   merge(g!, p, x, end, all, pos)
 
 # What is left of a union after `?`
-fn kept_part(g: inout Gen, v: V, ts: [Int], kept: Int) -> V:
+fn kept_part(g: inout Gen, v: Value, ts: [Int], kept: Int) -> Value:
   if ts.len() > 1:
     var out = v
-    out.t = kept
+    out.ty = kept
     return out
-  let q = g.add!(v.r, 8)
+  let q = g.add!(v.register, 8)
   let r = g.load!(kept, q)
-  g.inherit!(kept, r, v.t, v.r)
+  g.inherit!(kept, r, v.ty, v.register)
   let out = g.lent(kept, r, v.reg, v.shared, v.tied(), v.whole)
   if v.shared == OWN and v.life > 0:
     # From here on, the temporary is the payload.
-    if g.ts.heap(out.t) then g.rehold!(v.life, out.t, q) else g.take!(v)
+    if g.ts.heap(out.ty) then g.rehold!(v.life, out.ty, q) else g.take!(v)
   out
 # The members of `t` that are values, for something that looks at the others: `?`, `??` or `else`
 fn sides(g: Gen, t: Int, what: Str, pos: Pos) -> [Int] | Error:
@@ -3569,9 +3569,9 @@ fn has_tag(g: inout Gen, tag: Str, ts: [Int]) -> Str:
     c = if c == "" then hit else g.op!("w", "or {c}, {hit}")
   c
 # The value in a union, for the member `t`
-fn payload(g: inout Gen, v: V, t: Int) -> V:
-  let r = g.load!(t, g.add!(v.r, 8))
-  g.inherit!(t, r, v.t, v.r)
+fn payload(g: inout Gen, v: Value, t: Int) -> Value:
+  let r = g.load!(t, g.add!(v.register, 8))
+  g.inherit!(t, r, v.ty, v.register)
   g.lent(t, r, v.reg, v.shared, v.tied(), v.whole)
 
 # Whether an arm may pass on what its pattern takes out of the value, so that it pays to move the value. If an arm gives the value itself,
@@ -3607,13 +3607,13 @@ fn leaves(a: ast.Arm) -> Bool:
         _ -> a.role == ast.LEAVES
     _ -> a.role == ast.LEAVES
 
-fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Error:
+fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> Value | Error:
   let mix = takes_mix(g!, w)
   let tail = ends(g!, false)
   var v = expr(g!, p, m.of[0], ANY)?
   ends(g!, tail)
-  return v if v.t == NEVER
-  if v.shared != OWN and g.ts.heap(v.t) and gives_parts(m.arms):
+  return v if v.ty == NEVER
+  if v.shared != OWN and g.ts.heap(v.ty) and gives_parts(m.arms):
     if gives_away(g, v, m.of[0]):
       v = own_of(g!, v, m.of[0])
   if v.shared == VAR:
@@ -3625,9 +3625,9 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
   if v.life > 0:
     v.shared = FIXED
   g.fs[g.top].pins.push!(if loose then 0 else v.life)
-  let ms = g.ts.members(v.t)
-  let tag = if g.ts.kind(v.t) == UNION then g.l!("loadl " + v.r) else ""
-  let pats = patterns(g!, p, m.arms, v.t, ms, pos)?
+  let ms = g.ts.members(v.ty)
+  let tag = if g.ts.kind(v.ty) == UNION then g.l!("loadl " + v.register) else ""
+  let pats = patterns(g!, p, m.arms, v.ty, ms, pos)?
   let end = g.label!()
   var nexts = []
   for _ in m.arms:
@@ -3665,16 +3665,16 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       r = match a.body.kind:
         d: ast.Do -> block(g!, p, d.body, w)?
         _ -> unit()
-      if a.role == ast.LEAVES and not g.fs[g.top].dead and r.t != NEVER:
+      if a.role == ast.LEAVES and not g.fs[g.top].dead and r.ty != NEVER:
         return fail("E127", a.pos, "this block has to leave: end it with `return`, `break`, `continue` or a call that never returns")
     else if a.role == ast.DEFAULT and w == ANY:
-      let kept = g.ts.side(v.t, true)
+      let kept = g.ts.side(v.ty, true)
       let want = g.union!(p, kept)
       # In `a ?? b ?? c`, the rest may fail as well, and `b` says what the value is.
       let b = a.body.kind
       let more = b is ast.Bin and b.op == "??"
       r = expr(g!, p, a.body, if more then ANY else want)?
-      if not without(g, g.ts.side(r.t, true), kept).is_empty() and r.t != NEVER and not g.ts.fails(r.t):
+      if not without(g, g.ts.side(r.ty, true), kept).is_empty() and r.ty != NEVER and not g.ts.fails(r.ty):
         r = g.conv!(p, r, want, a.body.pos)?
     else:
       g.fs[g.top].mix = if chooses(a.body) then mix else -1
@@ -3706,7 +3706,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
 # when a field may not fit, and `all` when nothing is tested.
 struct Tested:
   t: Int = -1
-  values: [Value] = []
+  values: [Literal] = []
   fields: [FieldTest] = []
   part: Bool = false
   all: Bool = false
@@ -3715,7 +3715,7 @@ struct FieldTest:
   at: Int
   inner: [Tested]
 # A value in a pattern: a literal, and the type of the constant that it comes from, or -1
-struct Value:
+struct Literal:
   lit: Expr
   t: Int
   # The first of these types that the value belongs to, or -1
@@ -3845,7 +3845,7 @@ fn pattern(g: inout Gen, p: Prog, x: ast.Pat, of: Int, ms: [Int], pos: Pos) -> T
   out
 
 # The values that a pattern without literals stands for. None if it names types.
-fn constants(g: inout Gen, p: Prog, ty: ast.Ty) -> [Value] | Error:
+fn constants(g: inout Gen, p: Prog, ty: ast.Ty) -> [Literal] | Error:
   let env = g.fs[g.top].env
   let parts = match ty.kind:
     u: ast.Union -> u.members
@@ -3865,7 +3865,7 @@ fn is_const(p: Prog, module: Int, x: ast.Path) -> Bool:
     None -> false
 
 # A literal, or the literal that a constant stands for.
-fn pattern_value(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
+fn pattern_value(g: inout Gen, p: Prog, e: Expr) -> Literal | Error:
   let refused = fail("E102", e.pos, "a constant in a pattern must stand for a literal")
   var at = g.fs[g.top].env.module
   var lit = e
@@ -3891,7 +3891,7 @@ fn pattern_value(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
       ast.Num | ast.Text | ast.Chr | Bool:
         if t < 0 and i > 0:
           t = literal_type(lit)
-        return Value(lit: Expr(pos: e.pos, kind: lit.kind), t: t)
+        return Literal(lit: Expr(pos: e.pos, kind: lit.kind), t: t)
       _:
         return refused
     if name.s != "":
@@ -3919,15 +3919,15 @@ fn without(g: Gen, ts: [Int], drop: [Int]) -> [Int]:
   out
 
 # The matched value as one of its members, or as a smaller union.
-fn as_member(g: inout Gen, v: V, tag: Str, t: Int) -> V:
+fn as_member(g: inout Gen, v: Value, tag: Str, t: Int) -> Value:
   if tag == "" or g.ts.kind(t) == UNION:
     var x = v
-    x.t = t
+    x.ty = t
     return x
   payload(g!, v, t)
 
 # Jumps to `next` unless the pattern fits, and binds its names. `loose` is as in `bind_part`.
-fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, ms: [Int], next: Str, loose: Bool) -> () | Error:
+fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: Value, tag: Str, ms: [Int], next: Str, loose: Bool) -> () | Error:
   let t = x.t
   if t >= 0 and tag != "":
     let named = g.ts.members(t)
@@ -3945,7 +3945,7 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
       let whole = as_member(g!, v, tag, t)
       if a.name.s != "":
         bind_value(g!, a.name, whole)
-      let base = g.at_home!(t, whole.r)
+      let base = g.at_home!(t, whole.register)
       for i in 0..a.fields.len():
         let at = x.fields[i].at
         let part = g.ts.all[t].fields[at].ty
@@ -3974,7 +3974,7 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
       let e = value.lit
       let more = g.label!()
       let m = value.member(g, ms)
-      return fail("E100", e.pos, "the value is `" + g.ts.show(v.t) + "`, which never equals this") if m < 0
+      return fail("E100", e.pos, "the value is `" + g.ts.show(v.ty) + "`, which never equals this") if m < 0
       if tag != "":
         let k = g.tag!(m)
         let same = g.label!()
@@ -3983,7 +3983,7 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
       let l = as_member(g!, v, tag, m)
       let r = expr_ty(g!, p, e, m)?
       let c = compare(g!, "==", l, r, e.pos)?
-      g.jnz!(c.r, yes, more)
+      g.jnz!(c.register, yes, more)
       g.place!(more)
     g.jmp!(next)
     g.place!(yes)
@@ -3994,7 +3994,7 @@ fn test_guard(g: inout Gen, p: Prog, guard: Expr?, next: Str) -> () | Error:
     let x = expr_ty(g!, p, guard, BOOL)?
     let yes = g.label!()
     let c = g.close!(from, x)
-    g.jnz!(c.r, yes, next)
+    g.jnz!(c.register, yes, next)
     g.place!(yes)
   ()
 
@@ -4048,7 +4048,7 @@ fn fn_type(g: inout Gen, ps: [Param], ret: Int) -> Int:
   g.ts.function!(modes, parts)
 
 # Compiles parameters and body into the current function, and returns the IR's parameter list. A `ret` of -1 becomes the type of the
-# body's value, in `Fx.ret`.
+# body's value, in `Function.ret`.
 fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env: Bool, frame: Str) -> Str | Error:
   let task = replace(g.task_ok!, false)
   var at = 0
@@ -4092,7 +4092,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
     bind_as(g!, l, g.fs[g.top].locals.len() + 1)
     g.notes.type_at!(x.name.pos, x.name.mark, x.t)
   let v = block(g!, p, body, if ret == UNIT then DROP else ret)?
-  let gives = if ret < 0 then v.t else ret
+  let gives = if ret < 0 then v.ty else ret
   g.fs[g.top].ret = gives
   if g.ts.agg(gives):
     sig = ast.with_first("l %ret", sig)
@@ -4142,7 +4142,7 @@ fn expected(g: inout Gen, f: ast.Fun, w: Int) -> Expected | Error:
 
 # `f(a, _)`, a function that calls `f`. Only the called function says what `_` is and what `a` has to be, so the call is compiled twice: first to
 # find that out, and then in the function, where the other arguments are variables from outside.
-fn open_call(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
+fn open_call(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> Value | Error:
   let f = l.fun[0]
   let pos = f.name.pos
   let e = f.body[0].kind
@@ -4208,7 +4208,7 @@ fn open_call(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
   emit.cut(g.fs[g.top].locals!, mark)
   out
 # A variable for a value that was computed before
-fn kept_as(g: inout Gen, v: V, pos: Pos) -> Expr:
+fn kept_as(g: inout Gen, v: Value, pos: Pos) -> Expr:
   let n = Name(s: "given {g.id!()}", mark: -1, pos: pos)
   bind_value(g!, n, v)
   Expr(pos: pos, kind: n)
@@ -4240,7 +4240,7 @@ fn open_name(a: Expr, mode: Int) -> Name?:
   let u = a.kind
   let n = if u is ast.Un and u.op == "!" and mode == ast.INOUT then u.of[0].kind else u
   if n is Name and n.mark == prog.OPEN and (mode != ast.INOUT or u is ast.Un) then n else None
-fn asked(g: inout Gen, p: Prog, n: Name, mode: Int, w: Int) -> V | Error:
+fn asked(g: inout Gen, p: Prog, n: Name, mode: Int, w: Int) -> Value | Error:
   let k = g.open_calls.len() - 1
   let i = n.s.parse_int() ?? 0
   let x = g.open_calls[k][i]
@@ -4254,7 +4254,7 @@ fn asked(g: inout Gen, p: Prog, n: Name, mode: Int, w: Int) -> V | Error:
   return argument(g!, p, x.of[0], mode, w) if mode != ast.LET
   if w >= 0 then expr_ty(g!, p, x.of[0], w) else expr(g!, p, x.of[0], ANY)
 
-fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
+fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> Value | Error:
   return open_call(g!, p, l, w) if l.open
   let f = l.fun[0]
   let env = g.env()
@@ -4328,11 +4328,11 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
       g.take!(vs[i])
     reg = max(reg, vs[i].reg)
     let a = g.add!(q, fx.captures[i].off)
-    if g.ts.kind(vs[i].t) == CAPS:
-      let len = 8 * g.ts.all[vs[i].t].parts.len()
-      g.o!("blit " + vs[i].r + ", " + a + ", " + str(len))
+    if g.ts.kind(vs[i].ty) == CAPS:
+      let len = 8 * g.ts.all[vs[i].ty].parts.len()
+      g.o!("blit " + vs[i].register + ", " + a + ", " + str(len))
     else:
-      g.store!(vs[i].t, vs[i].r, a)
+      g.store!(vs[i].ty, vs[i].register, a)
   g.store_int!(q, e)
   if task:
     var uses = []
@@ -4550,7 +4550,7 @@ fn own_scheduler(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
   false
 # `with scope = sched.scope(s, workers)`. This is short for a binding of the scheduler, a scope with threads, `sched.begin(workers, s, threads)`, which
 # starts the workers in it, and the scope for the tasks. The end of the block takes them away in the other order.
-fn scheduled(g: inout Gen, p: Prog, b: [Stmt], x: ast.WithValue) -> V | Error:
+fn scheduled(g: inout Gen, p: Prog, b: [Stmt], x: ast.WithValue) -> Value | Error:
   let pos = x.value.pos
   let c = x.value.kind
   if c is ast.Call:
@@ -4571,7 +4571,7 @@ fn scheduled(g: inout Gen, p: Prog, b: [Stmt], x: ast.WithValue) -> V | Error:
         let args = [c.args[1].value, Expr(pos: pos, kind: s), Expr(pos: pos, kind: threads)].map e => ast.Arg(value: e)
         let begin = Expr(pos: pos, kind: ast.Member(of: m.of, name: "begin", at: m.at))
         let pool = expr_ty(g!, p, Expr(pos: pos, kind: ast.Call(of: [begin], args: args)), INT)?
-        return new_scope(g!, p, x.name.s, "call $rt_scope_pool(l {pool.r})")
+        return new_scope(g!, p, x.name.s, "call $rt_scope_pool(l {pool.register})")
   panic("no scheduler")
 fn is_system_cap(g: Gen, p: Prog, n: Name) -> Bool:
   match p.find(g.fs[g.top].env.module, n.s, n.mark):
@@ -4598,7 +4598,7 @@ fn scope_state(g: inout Gen, tasks: Str) -> Str:
   g.hold!(emit.IN_SCOPE, UNIT, s)
   s
 # A scope of the system, which `make` makes
-fn new_scope(g: inout Gen, p: Prog, name: Str, make: Str) -> V:
+fn new_scope(g: inout Gen, p: Prog, name: Str, make: Str) -> Value:
   task_run(g!)
   if not g.helpers.has("scope"):
     g.helpers.set!("scope", "$scope_spawn")
@@ -4618,7 +4618,7 @@ fn new_scope(g: inout Gen, p: Prog, name: Str, make: Str) -> V:
   g.val(t, rec, 0)
 
 # `Chan.new<T>(capacity)`. The type can also come from what the surrounding code expects.
-fn new_chan(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, pos: Pos) -> V | Error:
+fn new_chan(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, pos: Pos) -> Value | Error:
   return fail("E118", pos, "`Chan.new` takes one argument, the capacity") if args.len() != 1
   let at = args[0].value.pos
   if args[0].label != "" and args[0].label != "capacity":
@@ -4642,12 +4642,12 @@ fn new_chan(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, pos
   var drop = "0"
   if g.ts.heap(e):
     drop = g.helper!("drop", e)
-  g.o!("call $rt_chan_new(l {s}, l {place}, l {n.r}, l {size}, l {drop})")
+  g.o!("call $rt_chan_new(l {s}, l {place}, l {n.register}, l {size}, l {drop})")
   let v = g.val(t, s, 0)
   g.temp!(v)
 
 # `Mutex.new(value)`, or the same of an `RwLock` or `Arc`, where the type can come from the value or from what the surrounding code expects
-fn new_lock(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
+fn new_lock(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> Value | Error:
   return fail("E118", pos, "`{name}.new` takes 1 argument(s)") if args.len() != 1
   return fail("E118", args[0].value.pos, "`{name}.new` has no parameter `{args[0].label}`") if args[0].label != ""
   var of = types
@@ -4658,9 +4658,9 @@ fn new_lock(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg], wan
   let f = std_fn(p, "new_" + name.lower()).expect("the prelude has it")
   match run(g!, p, f, of, None, NO_EXPR, args, mem, pos):
     e: Error -> held(e, args[0].value.pos)
-    v: V:
+    v: Value:
       # For an editor, the mistakes in std itself do not count.
-      let of = g.ts.part(v.t, 0)
+      let of = g.ts.part(v.ty, 0)
       return fail("E105", args[0].value.pos, (if name == "Arc" then "an `Arc`" else "a lock") + " cannot hold `{g.ts.show(of)}`") if g.ts.scoped(of) or g.ts.holds(of)
       v
 fn held(e: Error, pos: Pos) -> Error:
@@ -4668,7 +4668,7 @@ fn held(e: Error, pos: Pos) -> Error:
 
 # ------------------------------------------------------------- calls
 
-fn after_call(g: inout Gen, r: Str, ret: Int, mem: Local) -> V:
+fn after_call(g: inout Gen, r: Str, ret: Int, mem: Local) -> Value:
   if ret == NEVER and not g.notes.on:
     g.o!("hlt")
     g.die!()
@@ -4807,7 +4807,7 @@ fn takes_cap(g: inout Gen, p: Prog, x: ast.Param, env: Env) -> Bool:
 
 # Checks arguments, and gives the symbol, the evaluated arguments and the result type. `recv` is the value of the receiver `re`, if
 # there is one.
-fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Expr, args: [ast.Arg], pos: Pos) -> Ready | Error:
+fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: Value?, re: Expr, args: [ast.Arg], pos: Pos) -> Ready | Error:
   let fun = p.funs[f.fun]
   let names = fun.generics.map n => n.s
   let own = Vars(names: f.names, types: f.types)
@@ -4825,7 +4825,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
       vars.types[f.names.len() + i] = types[i]
   let ps = fun.params
   let skip = match recv:
-    V -> 1
+    Value -> 1
     None -> 0
   # Put labelled arguments in parameter order.
   var slots = []
@@ -4882,10 +4882,10 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     for k in 0..slots.len():
       return fail("E118", pos, "missing argument `" + ps[skip + k].name.s + "`") if slots[k] < 0 and skip + k < ends
   var vs = []
-  if recv is V:
+  if recv is Value:
     let t = ps[0].ty
     if t is ast.Ty:
-      unify(g!, p, t, recv.t, vars!, f.module)
+      unify(g!, p, t, recv.ty, vars!, f.module)
     vs.push!(recv)
   for _ in slots:
     vs.push!(unit())
@@ -4907,7 +4907,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     else:
       hint(g!, p, a, ty, vars, f)?
     let v = argument(g!, p, a, x.mode, want)?
-    unify(g!, p, ty, v.t, vars!, f.module)
+    unify(g!, p, ty, v.ty, vars!, f.module)
     vs[skip + k] = v
   if vars.missing() != "":
     return fail("E113", pos, "cannot tell what `" + vars.missing() + "` is; write `" + fun.name.s + "<...>(...)`")
@@ -4953,8 +4953,8 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     let at = if i >= skip then slots[i - skip] else -1
     let where = if at >= 0 then args[at].value.pos else pos
     if want[i].mode == ast.INOUT:
-      if not g.ts.settle!(p, vs[i].t, t, where)?:
-        return fail("E100", where, "expected `" + g.ts.show(t) + "`, found `" + g.ts.show(vs[i].t) + "`")
+      if not g.ts.settle!(p, vs[i].ty, t, where)?:
+        return fail("E100", where, "expected `" + g.ts.show(t) + "`, found `" + g.ts.show(vs[i].ty) + "`")
     else:
       if at >= 0 and g.notes.on and g.notes.types_count and g.ts.is_cap(t):
         let n = args[at].value.kind
@@ -4981,11 +4981,11 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
   var out = []
   for i in 0..want.len():
     if g.ts.is_cap(want[i].t):
-      caps.append!(g.origin_of!(want[i].t, vs[i].r))
+      caps.append!(g.origin_of!(want[i].t, vs[i].register))
     else if g.ts.holds(want[i].t):
-      let all = g.sources!(want[i].t, vs[i].r)
+      let all = g.sources!(want[i].t, vs[i].register)
       caps.push!(all)
-    out.push!(emit.Pass(t: if want[i].mode == ast.INOUT then ARENA else vs[i].t, r: vs[i].r))
+    out.push!(emit.Pass(t: if want[i].mode == ast.INOUT then ARENA else vs[i].ty, r: vs[i].register))
   if not caps.is_empty():
     if not g.passed.has(sym):
       g.passed.set!(sym, [])
@@ -5023,29 +5023,29 @@ fn is_short(e: Expr) -> Bool:
     _ -> false
 
 # Like `push`, a map copies a variable that is still used later.
-fn sink_arg(g: inout Gen, v: sink V, e: Expr, in_map: Bool) -> V | Error:
+fn sink_arg(g: inout Gen, v: sink Value, e: Expr, in_map: Bool) -> Value | Error:
   if in_map:
     let x = own_of(g!, v, e)
     return detach(g!, x)
   consume(g!, v, e)
 # An argument for a `sink` parameter. A plain variable gives its value away; everything else is copied unless it is a temporary.
-fn consume(g: inout Gen, v: sink V, e: Expr) -> V | Error:
+fn consume(g: inout Gen, v: sink Value, e: Expr) -> Value | Error:
   let x = give(g!, v, e)?
   detach(g!, x)
 # The callee may return what it gets, and knows nothing about the caller's arenas.
-fn detach(g: inout Gen, v: sink V) -> V:
+fn detach(g: inout Gen, v: sink Value) -> Value:
   # The callee also writes to the place when it moves the value on, and a constant must not change.
-  if v.r.starts_with("$") and g.ts.agg(v.t):
+  if v.register.starts_with("$") and g.ts.agg(v.ty):
     var x = v
-    let s = g.slot_for!(x.t)
-    g.store!(x.t, x.r, s)
-    x.r = s
+    let s = g.slot_for!(x.ty)
+    g.store!(x.ty, x.register, s)
+    x.register = s
     return x
   return v if v.reg == 0
   var c = g.copy!(v)
   c.reg = 0
   g.temp!(c)
-fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
+fn give(g: inout Gen, v: sink Value, e: Expr) -> Value | Error:
   match e.kind:
     n: Name:
       let i = g.find_local(n.s, n.mark)
@@ -5083,7 +5083,7 @@ fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
     _ -> own_of(g!, v, e)
 
 # One argument. For `inout`, the value's `r` is the address of the variable. `want` is a type or ANY.
-fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
+fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> Value | Error:
   let n = open_name(a, mode)
   return asked(g!, p, n, mode, want) if n is Name
   match a.kind:
@@ -5104,10 +5104,10 @@ fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
   let x = done_with(g!, v, a)
   finished(g!, x, a)
 # An argument `x!` that the code changes right after it
-fn changed(g: inout Gen, p: Prog, a: Expr) -> V | Error:
+fn changed(g: inout Gen, p: Prog, a: Expr) -> Value | Error:
   let v = argument(g!, p, a, ast.INOUT, ANY)?
   make_own(g!, p, v)
-fn owned(g: inout Gen, p: Prog, e: Expr, ixs: [V]) -> Loc | Error:
+fn owned(g: inout Gen, p: Prog, e: Expr, ixs: [Value]) -> Loc | Error:
   let before = replace(g.change!, true)
   var next = 0
   let l = loc_at(g!, p, e, ixs, next!)
@@ -5117,7 +5117,7 @@ fn place_for_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
   let ixs = first_indexes(g!, p, e)?
   place_at(g!, p, e, ixs)
 # The same with indexes that are there already, because something ran after them
-fn place_at(g: inout Gen, p: Prog, e: Expr, ixs: [V]) -> Loc | Error:
+fn place_at(g: inout Gen, p: Prog, e: Expr, ixs: [Value]) -> Loc | Error:
   can_change(owned(g!, p, e, ixs)?, e)
 # The same for an argument, while others are still to come. `make_own` follows them.
 fn place_to_pass(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
@@ -5130,12 +5130,12 @@ fn place_to_pass(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
   if l.counted:
     g.shared.push!(emit.Shared(top: g.top, addr: l.addr, place: e, ixs: ixs))
   l
-fn make_own(g: inout Gen, p: Prog, v: sink V) -> V | Error:
+fn make_own(g: inout Gen, p: Prog, v: sink Value) -> Value | Error:
   var x = v
   for i in 0..g.shared.len():
-    if g.shared[i].top == g.top and g.shared[i].addr == x.r:
+    if g.shared[i].top == g.top and g.shared[i].addr == x.register:
       let s = g.shared[i]
-      x.r = (owned(g!, p, s.place, s.ixs)?).addr
+      x.register = (owned(g!, p, s.place, s.ixs)?).addr
       g.shared.swap!(i, g.shared.len() - 1)
       g.shared.pop!()
       break
@@ -5222,18 +5222,18 @@ fn late(place: Expr, part: Int) -> [Late]:
     return []
   [Late(part: part, key: prog.marked(n.s, n.mark), fixed: walk.is_fixed(place))]
 # An argument that read a variable which the call changes must not be a part of it any more.
-fn finished(g: inout Gen, v: sink V, a: Expr) -> V | Error:
+fn finished(g: inout Gen, v: sink Value, a: Expr) -> Value | Error:
   let n = g.fs[g.top].busy.len()
   return v if n == 0 or g.fs[g.top].busy[n - 1].is_empty()
   let busy = g.fs[g.top].busy[n - 1]
   for u in walk.of(a):
     if busy.contains(u.key()):
-      if g.ts.kind(v.t) == FN or g.ts.heap(v.t) and v.shared != emit.OWN:
+      if g.ts.kind(v.ty) == FN or g.ts.heap(v.ty) and v.shared != emit.OWN:
         return fail("E106", u.name.pos, "this argument is still a part of `{u.name.s}`, which the call changes; put it into a variable first")
-      if not g.ts.heap(v.t) and g.ts.agg(v.t):
-        let s = g.slot_for!(v.t)
-        g.store!(v.t, v.r, s)
-        return g.val(v.t, s, 0)
+      if not g.ts.heap(v.ty) and g.ts.agg(v.ty):
+        let s = g.slot_for!(v.ty)
+        g.store!(v.ty, v.register, s)
+        return g.val(v.ty, s, 0)
       return v
   v
 # Notes which variables the last part of a call may give away: those that nothing in the call changes. `done_with` has to follow
@@ -5265,7 +5265,7 @@ fn id_of(g: Gen, parts: [[Use]], key: Str) -> Int:
         return if i < 0 then 0 else g.fs[g.top].locals[i].id
   0
 # The value of a part of a call. If it still is a part of a variable, no later part can give that variable away.
-fn done_with(g: inout Gen, value: sink V, e: Expr) -> V:
+fn done_with(g: inout Gen, value: sink Value, e: Expr) -> Value:
   var v = value
   let n = g.fs[g.top].last.len() - 1
   return v if n < 0 or g.fs[g.top].last[n].is_empty()
@@ -5274,12 +5274,12 @@ fn done_with(g: inout Gen, value: sink V, e: Expr) -> V:
     let x = g.fs[g.top].last[n][i]
     if us.any(u => u.key() == x.key and not x.at.contains(u.name.pos)):
       g.fs[g.top].last[n][i].open -= 1
-      if (g.ts.kind(v.t) == FN or g.ts.heap(v.t) and v.shared != OWN) and may_be_part(e, x.key):
+      if (g.ts.kind(v.ty) == FN or g.ts.heap(v.ty) and v.shared != OWN) and may_be_part(e, x.key):
         g.fs[g.top].last[n][i].held = true
-      else if g.ts.agg(v.t) and not g.ts.heap(v.t):
-        let s = g.slot_for!(v.t)
-        g.store!(v.t, v.r, s)
-        v.r = s
+      else if g.ts.agg(v.ty) and not g.ts.heap(v.ty):
+        let s = g.slot_for!(v.ty)
+        g.store!(v.ty, v.register, s)
+        v.register = s
   v
 # The same for a receiver that is a place
 fn done_with_place(g: inout Gen, e: Expr):
@@ -5340,7 +5340,7 @@ fn no_handler_changes(g: inout Gen, n: Name?) -> () | Error:
   ()
 
 # `x |> f(a, _)`
-fn piped(g: inout Gen, p: Prog, c: ast.Call, w: Int, pos: Pos) -> V | Error:
+fn piped(g: inout Gen, p: Prog, c: ast.Call, w: Int, pos: Pos) -> Value | Error:
   let e = unpiped(c, pos)?
   let n = c.of[0].kind
   value_of(g!, p, e, w) else(err):
@@ -5374,7 +5374,7 @@ fn is_quiet(e: Expr) -> Bool:
     _ -> false
 
 # `amp` is set when the call has a `!`.
-fn call(g: inout Gen, p: Prog, c: ast.Call, amp: Bool, w: Int, pos: Pos) -> V | Error:
+fn call(g: inout Gen, p: Prog, c: ast.Call, amp: Bool, w: Int, pos: Pos) -> Value | Error:
   return piped(g!, p, c, w, pos) if c.piped != ast.UNPIPED
   var with_arena = false
   for a in c.args:
@@ -5402,7 +5402,7 @@ fn no_amp(amp: Bool, pos: Pos) -> () | Error:
   return fail("E104", pos, "this call changes nothing; remove the `!`") if amp
   ()
 
-fn call_in(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
+fn call_in(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> Value | Error:
   match f.kind:
     i: ast.Inst:
       # `Simd.splat<U8, 16>(x)` is `Simd<U8, 16>.splat(x)`.
@@ -5420,7 +5420,7 @@ fn call_in(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Boo
       call_base(g!, p, f, i.of[0], ts, args, mem, amp, w, pos)
     _ -> call_base(g!, p, f, f, [], args, mem, amp, w, pos)
 
-fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
+fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> Value | Error:
   let module = g.fs[g.top].env.module
   let mark = replace(g.call_mark!, walk.head_mark(base))
   let at = replace(g.call_at!, name_place(base))
@@ -5467,7 +5467,7 @@ fn name_place(e: Expr) -> Pos:
     m: ast.Member -> m.at
     _ -> e.pos
 
-fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
+fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> Value | Error:
   let one = in_group(g!, p, m)?
   if one.s != "":
     no_amp(amp, pos)?
@@ -5499,7 +5499,7 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
   method(g!, p, m, types, args, amp, mem, w, pos)
 
 # Calls a function value.
-fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Bool, pos: Pos) -> V | Error:
+fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Bool, pos: Pos) -> Value | Error:
   no_amp(amp, pos)?
   var parts = [walk.of(f)]
   for a in args:
@@ -5622,7 +5622,7 @@ fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
 # the call. Each capability comes from the innermost block that has it. A block with one binding for everything still missing gives
 # that one; otherwise its bindings give one capability each. Like a name, a binding is seen only by calls with the same hygiene mark.
 # `to` is where the parameter is declared, if the callee is known.
-fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | Error:
+fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> Value | Error:
   let asks = replace(g.asks!, false)
   let deep = replace(g.deep!, false)
   let to_fun = replace(g.for_call!, -1)
@@ -5689,7 +5689,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
       # Only for the types: this code is thrown away.
       let s = g.slot!(8 * need.len())
       g.origin.set!(s, need.map(x => [0]))
-      return if g.ts.kind(t) == CAP then V(t: t, r: s) else g.val(t, s, 0)
+      return if g.ts.kind(t) == CAP then Value(ty: t, register: s) else g.val(t, s, 0)
   if not none.is_empty() and asks and not sealed and not none.any(x => g.is_id(x, "::Scope")) and g.call_mark == 0 and g.fs[level].fun >= 0:
     for k in level..g.top + 1:
       for l in g.fs[k].locals:
@@ -5704,7 +5704,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
       g.wants.push!(emit.Want(fun: g.fs[level].fun, t: x, to: to_fun, pos: pos))
     # This round is thrown away, so any value will do.
     g.origin.set!("0", need.map(_ => [0]))
-    return V(t: t, r: "0")
+    return Value(ty: t, register: "0")
   if not none.is_empty() and to_fun >= 0 and not sealed:
     let by = g.fs[level].owner
     let fixed = by >= 0 and g.fs[level].fun < 0 and p.funs[by].name.s != "main"
@@ -5722,7 +5722,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
     if taken.len() == need.len():
       let d = native_cap(g!, p, t, pos, "app")?
       g.origin.set!(d, need.map(x => [0]))
-      return V(t: t, r: d)
+      return Value(ty: t, register: d)
     var origins = []
     let s = g.slot!(8 * need.len())
     for i in 0..need.len():
@@ -5730,8 +5730,8 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
         n: Name:
           let whole = variable(g!, p, n)?
           let v = g.project!(p, whole, need[i])
-          g.store_int!(v.r, g.add!(s, 8 * i))
-          origins.append!(g.origin_of!(need[i], v.r))
+          g.store_int!(v.register, g.add!(s, 8 * i))
+          origins.append!(g.origin_of!(need[i], v.register))
         None:
           origins.push!([0])
           let d = native_cap(g!, p, need[i], pos, "app")?
@@ -5779,8 +5779,8 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
   for i in 0..names.len():
     let whole = variable(g!, p, names[i])?
     let v = g.project!(p, whole, need[i])
-    g.store_int!(v.r, g.add!(s, 8 * i))
-    origins.append!(g.origin_of!(need[i], v.r))
+    g.store_int!(v.register, g.add!(s, 8 * i))
+    origins.append!(g.origin_of!(need[i], v.register))
   g.origin.set!(s, origins)
   g.val(t, s, 0)
 fn still_missing(need: [Int], from: [Name?]) -> [Int]:
@@ -5800,16 +5800,16 @@ fn join_place(g: inout Gen, p: Prog, e: Expr, reg: Int, pos: Pos) -> () | Error:
     join(g!, l.root, reg, pos)?
   ()
 
-fn call_value(g: inout Gen, p: Prog, v: V, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
-  return fail("E100", pos, "`" + g.ts.show(v.t) + "` cannot be called") if g.ts.kind(v.t) != FN
-  let n = g.ts.all[v.t].parts.len() - 1
-  let ret = g.ts.part(v.t, n)
-  let ts = g.ts.all[v.t].parts[0..n]
-  let modes = g.ts.all[v.t].modes
+fn call_value(g: inout Gen, p: Prog, v: Value, args: [ast.Arg], mem: Local, pos: Pos) -> Value | Error:
+  return fail("E100", pos, "`" + g.ts.show(v.ty) + "` cannot be called") if g.ts.kind(v.ty) != FN
+  let n = g.ts.all[v.ty].parts.len() - 1
+  let ret = g.ts.part(v.ty, n)
+  let ts = g.ts.all[v.ty].parts[0..n]
+  let modes = g.ts.all[v.ty].modes
   return fail("E118", pos, "this function takes " + str(n) + " argument(s)") if not fits(g, args.len(), modes, ts)
   let xs = indirect_args(g!, p, args, modes, ts, "this function", pos)?
-  let code = g.l!("loadl " + v.r)
-  let e = g.cell!(v.r, 8)
+  let code = g.l!("loadl " + v.register)
+  let e = g.cell!(v.register, 8)
   let old = arena_on(g!, mem)
   let r = g.emit_call!(code, e, xs, ret)
   arena_off(g!, old)
@@ -5830,8 +5830,8 @@ fn indirect_args(g: inout Gen, p: Prog, args: [ast.Arg], modes: [Int], ts: [Int]
   for i in 0..args.len():
     let a = args[i].value
     let v = argument(g!, p, a, modes[i], ts[i])?
-    if modes[i] == ast.INOUT and not g.ts.same(v.t, ts[i]):
-      return fail("E100", a.pos, "expected `" + g.ts.show(ts[i]) + "`, found `" + g.ts.show(v.t) + "`")
+    if modes[i] == ast.INOUT and not g.ts.same(v.ty, ts[i]):
+      return fail("E100", a.pos, "expected `" + g.ts.show(ts[i]) + "`, found `" + g.ts.show(v.ty) + "`")
     vs.push!(v)
   for i in 0..args.len():
     if modes[i] == ast.SINK:
@@ -5845,7 +5845,7 @@ fn indirect_args(g: inout Gen, p: Prog, args: [ast.Arg], modes: [Int], ts: [Int]
   for i in 0..vs.len():
     if modes[i] == ast.SINK:
       g.take!(vs[i])
-    out.push!(emit.Pass(t: if modes[i] == ast.INOUT then ARENA else vs[i].t, r: vs[i].r))
+    out.push!(emit.Pass(t: if modes[i] == ast.INOUT then ARENA else vs[i].ty, r: vs[i].register))
   out
 const NO_EXPR = Expr(pos: Pos(), kind: ())
 
@@ -5879,7 +5879,7 @@ fn named_type(g: inout Gen, p: Prog, n: Name, args: [ast.Ty]) -> Int | Error:
     return e
   t
 
-fn run(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Expr, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn run(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: Value?, re: Expr, args: [ast.Arg], mem: Local, pos: Pos) -> Value | Error:
   let x = prepare(g!, p, f, types, recv, re, args, pos)?
   let old = arena_on(g!, mem)
   let r = g.emit_call!(x.sym, "", x.args, x.ret)
@@ -5895,7 +5895,7 @@ fn std_fn(p: Prog, name: Str) -> emit.FnRef?:
     return emit.FnRef(module: 0, fun: d.at) if d.kind is prog.Kind.Fun
   None
 
-fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> Value | Error:
   let kind = g.ts.kind(t)
   if kind == SOA and m == "new" and args.is_empty():
     let s = g.slot!(24)
@@ -5907,7 +5907,7 @@ fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.A
     let v = expr_ty(g!, p, args[0].value, e)?
     let s = g.slot_for!(t)
     let from = g.slot_for!(e)
-    g.store!(e, v.r, from)
+    g.store!(e, v.register, from)
     let n = g.ts.all[t].n
     let l = g.view!(s, n)
     let k = g.each!(l)
@@ -5919,14 +5919,14 @@ fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.A
   return ast_static(g!, p, m, args, pos) if t == AST
   if t == PTR and m == "from_int" and args.len() == 1:
     let v = expr_ty(g!, p, args[0].value, INT)?
-    return V(t: PTR, r: v.r)
-  return V(t: PTR, r: "0") if t == PTR and m == "null" and args.is_empty()
+    return Value(ty: PTR, register: v.register)
+  return Value(ty: PTR, register: "0") if t == PTR and m == "null" and args.is_empty()
   if m == "wrap" and g.ts.is_int(t):
     # The lowest bits
     takes(1, args, "wrap", pos)?
     let v = expr(g!, p, args[0].value, INT)?
-    return fail("E100", pos, "`wrap` needs an integer, not `" + g.ts.show(v.t) + "`") if not g.ts.is_int(v.t)
-    return V(t: t, r: g.wrap!(t, v.r))
+    return fail("E100", pos, "`wrap` needs an integer, not `" + g.ts.show(v.ty) + "`") if not g.ts.is_int(v.ty)
+    return Value(ty: t, register: g.wrap!(t, v.register))
   let f = g.struct_fn(p, t, m) else:
     return no_function(g, t, m, pos)
   unshared(g!, false, NO_EXPR, args)?
@@ -5945,7 +5945,7 @@ fn is_block(e: Expr) -> Bool:
 fn here(p: Prog, pos: Pos) -> ast.Arg:
   ast.Arg(label: "at", value: Expr(pos: pos, kind: ast.Text(text: "\"" + emit.place_of(p, pos).replace("\\", "\\\\") + "\"")))
 
-fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, w: Int, pos: Pos) -> V | Error:
+fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, w: Int, pos: Pos) -> Value | Error:
   let b = e.of[0]
   let m = e.name
   let n = b.kind
@@ -5955,7 +5955,7 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
       g.notes.owner_at!(e.at, ARENA)
       return arena_method(g!, a, m, args, amp, pos)
   let limited = limit_call(g!, p, e, args, pos)?
-  return limited if limited.t >= 0
+  return limited if limited.ty >= 0
   # With `!`, the place is computed after the arguments, because they may run code that moves it.
   var l = Loc(t: UNIT)
   if amp and walk.root(b).has_value():
@@ -5987,7 +5987,7 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
     let v = g.read!(place)
     return call_value(g!, p, v, args, mem, pos)
   let own = builtin_method(g!, p, l, b, m, args, amp, mem, pos)?
-  return own if own.t >= 0
+  return own if own.ty >= 0
   # As with `?`, `None` and errors say why there is no value.
   var ts = types
   var all = args
@@ -6016,15 +6016,15 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   run(g!, p, f, ts, v, b, all, mem, pos)
 
 # What an arena has given out, for tests
-fn arena_method(g: inout Gen, a: Local, m: Str, args: [ast.Arg], amp: Bool, pos: Pos) -> V | Error:
+fn arena_method(g: inout Gen, a: Local, m: Str, args: [ast.Arg], amp: Bool, pos: Pos) -> Value | Error:
   return no_function(g, ARENA, m, pos) if m != "blocks" and m != "bytes"
   marked(m, false, amp, pos)?
   takes(0, args, m, pos)?
   let q = g.l!("loadl " + a.addr)
   let r = g.l!("call $rt_arena_{m}(l {q})")
-  V(t: INT, r: r)
+  Value(ty: INT, register: r)
 
-fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
+fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> Value | Error:
   let ps = p.funs[f.fun].params
   if ps.is_empty() or ps[0].name.s != "self":
     return fail("E118", pos, "`{m}` has no `self`; call it as `{g.ts.show(l.t)}.{m}(...)`")
@@ -6036,7 +6036,7 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
     # A temporary, which lives until the end of the statement
     let own = g.own!(g.read!(l))
     recv = own
-    recv.r = g.at_home!(own.t, own.r)
+    recv.register = g.at_home!(own.ty, own.register)
     done_with_place(g!, b)
   else if changes:
     let x = place_to_pass(g!, p, b)?
@@ -6049,7 +6049,7 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
     recv = done_with(g!, v, b)
   run(g!, p, f, types, recv, b, args, mem, pos)
 
-fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, w: Int, pos: Pos) -> V | Error:
+fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, w: Int, pos: Pos) -> Value | Error:
   let t = l.t
   return c_memory(g!, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
   return fail("E101", pos, "`ffi.view(text)` can only stand directly in the call of a C function, because the pointer is only good as long as the text") if g.is_id(t, prog.FFI_ID) and m == "view"
@@ -6122,7 +6122,7 @@ fn place_of(g: inout Gen, p: Prog, pos: Pos):
     let at = g.at!(p, pos)
     g.o!("call $rt_place(l {at})")
 # `scope.spawn(f)` where something uses the `Task`. The function may return anything then.
-fn spawn_for(g: inout Gen, p: Prog, l: Loc, b: Expr, args: [ast.Arg], pos: Pos) -> V | Error:
+fn spawn_for(g: inout Gen, p: Prog, l: Loc, b: Expr, args: [ast.Arg], pos: Pos) -> Value | Error:
   let e = args[0].value
   let k = e.kind
   if k is ast.Lambda:
@@ -6132,8 +6132,8 @@ fn spawn_for(g: inout Gen, p: Prog, l: Loc, b: Expr, args: [ast.Arg], pos: Pos) 
       g.hint_modes = []
   g.task_uses = []
   let f = expr(g!, p, e, ANY)?
-  let parts: [Int] = if g.ts.kind(f.t) == FN then g.ts.all[f.t].parts else []
-  return fail("E100", e.pos, "`spawn` needs a function without parameters, not `{g.ts.show(f.t)}`") if parts.len() != 1
+  let parts: [Int] = if g.ts.kind(f.ty) == FN then g.ts.all[f.ty].parts else []
+  return fail("E100", e.pos, "`spawn` needs a function without parameters, not `{g.ts.show(f.ty)}`") if parts.len() != 1
   task_needs(g!, l.t, g.load!(l.t, l.addr), pos)
   let mark = g.fs[g.top].locals.len()
   let n = Name(s: "work", mark: prog.SYSTEM, pos: pos)
@@ -6144,7 +6144,7 @@ fn spawn_for(g: inout Gen, p: Prog, l: Loc, b: Expr, args: [ast.Arg], pos: Pos) 
   out
 
 # `ffi.run(value, f, memory: 64.mb, time: 2.s)` of `Ffi.Sandbox`. The function runs in another process, where only its code is.
-fn sandbox_method(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn sandbox_method(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], mem: Local, pos: Pos) -> Value | Error:
   if m != "run":
     let more = if m == "load" or m == "store" or m == "text" or m == "bytes" then "; that works in the function that `run` calls, which has `Ffi.Unsafe`" else ""
     return fail("E101", pos, "`{g.ts.show(t)}` has no function `{m}`{more}")
@@ -6162,11 +6162,11 @@ fn sandbox_method(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], mem: L
   let at = plain[1].value.pos
   let f = expr(g!, p, plain[1].value, ANY)?
   let form = "`run` needs a function that takes the value and `cap Ffi.Unsafe`"
-  return fail("E100", at, "{form}, not `{g.ts.show(f.t)}`") if g.ts.kind(f.t) != FN
-  let parts = g.ts.all[f.t].parts
-  let fine = parts.len() == 3 and g.is_id(parts[1], prog.FFI_ID) and g.ts.all[f.t].modes[0] != ast.INOUT
-  return fail("E100", at, "{form}, and nothing else; this one is `{g.ts.show(f.t)}`") if not fine
-  return fail("E105", at, "this function runs in another process, so it cannot use variables from here; put them into the value") if not g.code.has(f.r)
+  return fail("E100", at, "{form}, not `{g.ts.show(f.ty)}`") if g.ts.kind(f.ty) != FN
+  let parts = g.ts.all[f.ty].parts
+  let fine = parts.len() == 3 and g.is_id(parts[1], prog.FFI_ID) and g.ts.all[f.ty].modes[0] != ast.INOUT
+  return fail("E100", at, "{form}, and nothing else; this one is `{g.ts.show(f.ty)}`") if not fine
+  return fail("E105", at, "this function runs in another process, so it cannot use variables from here; put them into the value") if not g.code.has(f.register)
   # It may do in there what this capability allows.
   var has = g.ts.cap_of!(p, 0, prog.FFI, [])
   let ls = g.ts.all[t].limits
@@ -6185,12 +6185,12 @@ fn sandbox_method(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], mem: L
     bind_value(g!, n, x)
     given.push!(ast.Arg(value: Expr(pos: pos, kind: n)))
   given.append!(all)
-  let out = run(g!, p, std_fn(p, "sandbox_run").expect("the prelude has it"), [f.t, parts[0], parts[2]], None, NO_EXPR, given, mem, pos)?
+  let out = run(g!, p, std_fn(p, "sandbox_run").expect("the prelude has it"), [f.ty, parts[0], parts[2]], None, NO_EXPR, given, mem, pos)?
   emit.cut(g.fs[g.top].locals!, mark)
   out
 
 # `sync.lock(m, f)` and the like, where `b` is the capability. The prelude has a function for each of them.
-fn sync_method(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn sync_method(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> Value | Error:
   return no_function(g, t, m, pos) if not ["lock", "read", "write", "set"].contains(m)
   return fail("E118", pos, "`{m}` takes 2 argument(s)") if args.len() != 2
   for a in args:
@@ -6200,12 +6200,12 @@ fn sync_method(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, types: [Int], arg
   return fail("E105", pos, "`in: {mem.name}` has no effect here, because the value of a lock outlives every arena") if mem.found() and m != "read"
   unshared(g!, false, args[0].value, args[1..2])?
   let lock = expr(g!, p, args[0].value, ANY)?
-  let id = g.ts.all[lock.t].id
+  let id = g.ts.all[lock.ty].id
   let want = if m == "lock" then "::Mutex" else if m == "set" and id == "::Mutex" then id else "::RwLock"
   if id != want:
     let other = if id == "::Mutex" then "; a `Mutex` has `lock`" else if id == "::RwLock" then "; an `RwLock` has `read` and `write`" else ""
     let of = if m == "set" then "a `Mutex` or an `RwLock`" else if m == "lock" then "a `Mutex`" else "an `RwLock`"
-    return fail("E100", args[0].value.pos, "`{m}` needs {of}, not `{g.ts.show(lock.t)}`{other}")
+    return fail("E100", args[0].value.pos, "`{m}` needs {of}, not `{g.ts.show(lock.ty)}`{other}")
   # Behind the function come more arguments, so it is not the last one there.
   var all = [ast.Arg(value: args[1].value)]
   if m != "set":
@@ -6216,7 +6216,7 @@ fn sync_method(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, types: [Int], arg
 
 # `scope.on_exit(cleanup)`. The function takes what the one of `spawn` does, and may use capabilities in the same way. It runs where the block of
 # the scope ends, so it only needs those that are still there then.
-fn on_exit(g: inout Gen, p: Prog, l: Loc, takes: [Param], args: [ast.Arg], pos: Pos) -> V | Error:
+fn on_exit(g: inout Gen, p: Prog, l: Loc, takes: [Param], args: [ast.Arg], pos: Pos) -> Value | Error:
   return fail("E118", pos, "`on_exit` takes 1 argument(s)") if args.len() != 1
   if args[0].value.kind is ast.Lambda:
     g.task = true
@@ -6240,7 +6240,7 @@ fn on_exit(g: inout Gen, p: Prog, l: Loc, takes: [Param], args: [ast.Arg], pos: 
   g.origin.set!(s, [to])
   g.val(t, s, 0)
 
-const NO_METHOD = V(t: -1, r: "")
+const NO_METHOD = Value(ty: -1, register: "")
 
 # What floats can do with one instruction
 fn rounds(m: Str) -> Bool:
@@ -6249,7 +6249,7 @@ fn rounds(m: Str) -> Bool:
     _ -> false
 
 # The methods that no Water code could have, for types without functions of their own. NO_METHOD if this is none of them.
-fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
+fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> Value | Error:
   let t = l.t
   let i = g.ts.all[t]
   if m == "copy" and t != AST and not g.ts.holds(t) and not g.ts.scoped(t):
@@ -6260,21 +6260,21 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     var c = g.copy!(v)
     arena_off(g!, old)
     if g.ts.agg(t) and not g.ts.heap(t):
-      c.r = g.slot_for!(t)
-      g.store!(t, v.r, c.r)
+      c.register = g.slot_for!(t)
+      g.store!(t, v.register, c.register)
     c.reg = mem.reg
     return g.temp!(c)
   if t == PTR and m == "add" and args.len() == 1:
     marked(m, false, amp, pos)?
     let a = g.load!(t, l.addr)
     let n = expr_ty(g!, p, args[0].value, INT)?
-    let r = g.l!("add {a}, {n.r}")
-    return V(t: PTR, r: r)
+    let r = g.l!("add {a}, {n.register}")
+    return Value(ty: PTR, register: r)
   if t == PTR and m == "is_null" and args.is_empty():
     marked(m, false, amp, pos)?
     let a = g.load!(t, l.addr)
     let r = g.flag!("ceql {a}, 0")
-    return V(t: BOOL, r: r)
+    return Value(ty: BOOL, register: r)
   if t == AST:
     marked(m, false, amp, pos)?
     let a = g.load!(t, l.addr)
@@ -6288,14 +6288,14 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     if op != "":
       marked(m, false, amp, pos)?
       takes(0, args, m, pos)?
-      let r = g.l!(op + g.read!(l).r)
-      return V(t: INT, r: r)
+      let r = g.l!(op + g.read!(l).register)
+      return Value(ty: INT, register: r)
   if g.float(t) and rounds(m):
     marked(m, false, amp, pos)?
     takes(0, args, m, pos)?
     let v = g.read!(l)
-    let r = g.op!(emit.class_of(t), m + " " + v.r)
-    return V(t: t, r: r)
+    let r = g.op!(emit.class_of(t), m + " " + v.register)
+    return Value(ty: t, register: r)
   if i.kind == SIMD:
     marked(m, false, amp, pos)?
     if i.flag and m == "first":
@@ -6305,16 +6305,16 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
       let bits = simd_method(g!, p, v, "bits", [], pos)?
       let ret = g.union!(p, [INT, NONE])
       let sym = g.instance!(p, std_fn(p, "first_bit").expect("first_bit"))
-      let r = g.emit_call!(sym, "", [emit.Pass(t: INT, r: bits.r)], ret)
+      let r = g.emit_call!(sym, "", [emit.Pass(t: INT, r: bits.register)], ret)
       return g.val(ret, r, 0)
     let v = g.read!(l)
     let r = simd_method(g!, p, v, m, args, pos)?
-    return no_function(g, t, m, pos) if r.t < 0
+    return no_function(g, t, m, pos) if r.ty < 0
     return r
   if i.kind == ARRAY and m == "len":
     marked(m, false, amp, pos)?
     takes(0, args, m, pos)?
-    return V(t: INT, r: str(i.n))
+    return Value(ty: INT, register: str(i.n))
   if i.kind == ARRAY and m == "list":
     marked(m, false, amp, pos)?
     takes(0, args, m, pos)?
@@ -6332,7 +6332,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     takes(0, args, m, pos)?
     let r = g.length!(l.addr)
     g.small.set!(r, true)
-    return V(t: INT, r: r)
+    return Value(ty: INT, register: r)
   return NO_METHOD if t == STR
   if m == "clear":
     marked(m, true, amp, pos)?
@@ -6353,7 +6353,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     takes(0, args, m, pos)?
     let n = g.cell!(l.addr, 8)
     let r = g.flag!("ceql {n}, 0")
-    return V(t: BOOL, r: r)
+    return Value(ty: BOOL, register: r)
   return unsettled(g, t, pos) if open and (m == "pop" or m == "get" or m == "last" or m == "swap")
   if m == "pop" or m == "get" or m == "last":
     marked(m, m == "pop", amp, pos)?
@@ -6372,7 +6372,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     let xs = place_at(g!, p, b, ixs)?
     let at = g.at!(p, pos)
     let n = str(g.ts.size(i.parts[0]))
-    g.o!("call $rt_list_swap(l {at}, l {xs.addr}, l {x.r}, l {y.r}, l {n})")
+    g.o!("call $rt_list_swap(l {at}, l {xs.addr}, l {x.register}, l {y.register}, l {n})")
     return unit()
   NO_METHOD
 
@@ -6407,9 +6407,9 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
     let cells = g.row_cells!(Loc(t: e, mutable: true, row: l.addr, at: n))
     for i in 0..cells.len():
       let x = g.ts.all[e].fields[i]
-      g.store!(x.ty, g.load!(x.ty, g.add!(v.r, x.off)), cells[i])
+      g.store!(x.ty, g.load!(x.ty, g.add!(v.register, x.off)), cells[i])
   else:
-    g.store!(e, v.r, g.element_of!(e, l.addr, n))
+    g.store!(e, v.register, g.element_of!(e, l.addr, n))
   g.store_int!(g.l!("add {n}, 1"), np)
   ()
 
@@ -6431,11 +6431,11 @@ fn append(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos)
   let v = if moves then keep(g!, given, l.root, a)? else given
   if mem.reg > 0:
     join(g!, l.root, mem.reg, pos)?
-  g.o!("call $rt_list_append(l {l.addr}, l {v.r}, l {g.ts.size(e)}, l {Int(moves)})")
+  g.o!("call $rt_list_append(l {l.addr}, l {v.register}, l {g.ts.size(e)}, l {Int(moves)})")
   arena_off(g!, old)
 
 # `pop`, `get` and `last` of a list, and `get` of a map
-fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
+fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], pos: Pos) -> Value | Error:
   let pop = m == "pop"
   takes(Int(m == "get"), args, m, pos)?
   let x = if pop then place_for_change(g!, p, b)? else l
@@ -6449,10 +6449,10 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
     i = known_at(g, b, args[0].value)
     if i == "":
       let key = expr_ty(g!, p, args[0].value, g.ts.part(x.t, 0))?
-      i = g.map_call!(p, x.t, "find", [x.addr, key.r])
+      i = g.map_call!(p, x.t, "find", [x.addr, key.register])
     c = g.op!("w", "csgel {i}, 0")
   else if m == "get":
-    i = expr_ty(g!, p, args[0].value, INT)?.r
+    i = expr_ty(g!, p, args[0].value, INT)?.register
     c = g.op!("w", "cultl {i}, {n}")
   else:
     i = g.l!("sub {n}, 1")
@@ -6481,11 +6481,11 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   else:
     v = g.read!(x.part(e, addr))
   end_branch(g!, both!, v, ut, no)
-  end_branch(g!, both!, V(t: NONE, r: "0"), ut, "")
+  end_branch(g!, both!, Value(ty: NONE, register: "0"), ut, "")
   merge(g!, p, both, end, ut, pos)
 
 # `m.set!(key, value)`. In `m.set!(k, (m.get(k) ?? 0) + 1)`, the entry is looked up once.
-fn map_set(g: inout Gen, p: Prog, t: Int, b: Expr, args: [ast.Arg], pos: Pos) -> V | Error:
+fn map_set(g: inout Gen, p: Prog, t: Int, b: Expr, args: [ast.Arg], pos: Pos) -> Value | Error:
   unshared(g!, true, b, args)?
   let place = place_to_pass(g!, p, b)?
   done_with_place(g!, b)
@@ -6497,15 +6497,15 @@ fn map_set(g: inout Gen, p: Prog, t: Int, b: Expr, args: [ast.Arg], pos: Pos) ->
   let n = g.known.len()
   let still = gets(of, b, k) and is_still_here(g!, b, of)
   if still and is_still_here(g!, k, of):
-    at = g.map_call!(p, t, "find", [place.addr, key.r])
+    at = g.map_call!(p, t, "find", [place.addr, key.register])
     g.known.push!(emit.Known(top: g.top, names: g.fs[g.top].locals.len(), of: b, key: k, at: at))
   let made = argument(g!, p, of, ast.SINK, g.ts.part(t, 1))
   emit.cut(g.known!, n)
   let given = g.conv!(p, made?, g.ts.part(t, 1), of.pos)?
   let root = walk.root(k)
   # A new entry gets a copy of the key. The value may move what the key is a part of, so then the copy comes first.
-  let moves = g.ts.heap(given.t) and root is Name and walk.of(of).any(u => u.name.s == root.s and u.name.mark == root.mark)
-  let copies = key.shared != OWN and g.ts.heap(key.t)
+  let moves = g.ts.heap(given.ty) and root is Name and walk.of(of).any(u => u.name.s == root.s and u.name.mark == root.mark)
+  let copies = key.shared != OWN and g.ts.heap(key.ty)
   let free = copies and gives_away(g, key, k)
   let lends = not moves and (at != "-2" or copies and not free)
   if not lends:
@@ -6519,7 +6519,7 @@ fn map_set(g: inout Gen, p: Prog, t: Int, b: Expr, args: [ast.Arg], pos: Pos) ->
     g.take!(key)
   g.take!(v)
   let f = g.struct_fn(p, t, if lends then "set_at" else "set").expect("a function of Map")
-  var xs = [emit.Pass(t: ARENA, r: to.r), emit.Pass(t: key.t, r: key.r), emit.Pass(t: v.t, r: v.r)]
+  var xs = [emit.Pass(t: ARENA, r: to.register), emit.Pass(t: key.ty, r: key.register), emit.Pass(t: v.ty, r: v.register)]
   if lends:
     xs.push!(emit.Pass(t: INT, r: at))
   let sym = g.instance!(p, f)
@@ -6562,7 +6562,7 @@ fn known_at(g: Gen, m: Expr, key: Expr) -> Str:
 fn is_named(locals: [Local], n: Name?) -> Bool:
   n is Name and locals.any(l => l.named(n.s, n.mark))
 
-fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
+fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> Value | Error:
   if p.session and n.mark == prog.SYSTEM:
     return keep_variable(g!, p, args) if n.s == "__keep"
     return show_result(g!, p, args[0].value) if n.s == "__show"
@@ -6595,11 +6595,11 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
   return construct_type(g!, p, own, args, want, pos) if n.s == "Self" and own >= 0 and g.ts.kind(own) == STRUCT
   return field_list(g!, p, types[0], pos) if n.s == "fields_of" and types.len() == 1 and args.is_empty()
   builtin_call(g!, p, n, args, mem, pos)
-fn construct_type(g: inout Gen, p: Prog, t: Int, args: [ast.Arg], want: Int, pos: Pos) -> V | Error:
+fn construct_type(g: inout Gen, p: Prog, t: Int, args: [ast.Arg], want: Int, pos: Pos) -> Value | Error:
   let i = g.ts.all[t]
   construct(g!, p, i.module, i.decl, i.id[p.mods[i.module].name.len() + 2..i.id.len()], i.parts, args, want, pos)
 
-fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], args: [ast.Arg], want: Int, pos: Pos) -> V | Error:
+fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], args: [ast.Arg], want: Int, pos: Pos) -> Value | Error:
   let s = p.structs[at]
   let made = replace(g.making!, false)
   let inside = made or m == g.fs[g.top].env.module
@@ -6645,7 +6645,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
     else:
       let t = g.ts.ty_in!(p, ty, vars.env(m, -1), a.pos)?
       v = expr_ty(g!, p, a, t)?
-    unify(g!, p, ty, v.t, vars!, m)
+    unify(g!, p, ty, v.ty, vars!, m)
     vs.push!(done_with(g!, v, a))
   let open = vars.missing()
   return fail("E113", pos, "cannot tell what `{open}` is; write `{name}<...>(...)`") if open != ""
@@ -6674,22 +6674,22 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
     g.take!(v)
     reg = max(reg, v.reg)
     # It stays in its register.
-    return g.val(t, v.r, reg) if s.wraps and not g.ts.agg(t)
-    held.append!(g.sources!(x.ty, v.r))
-    g.store!(x.ty, v.r, g.add!(slot, x.off))
+    return g.val(t, v.register, reg) if s.wraps and not g.ts.agg(t)
+    held.append!(g.sources!(x.ty, v.register))
+    g.store!(x.ty, v.register, g.add!(slot, x.off))
   if g.ts.holds(t):
     g.origin.set!(slot, [held])
   let v = g.val(t, slot, reg)
   g.temp!(v)
 
 # Functions of the runtime, which the prelude calls as `__name<Result>(...)`.
-fn move_item(g: inout Gen, t: Int, to: Str, j: Str, from: Str, i: Str) -> V:
+fn move_item(g: inout Gen, t: Int, to: Str, j: Str, from: Str, i: Str) -> Value:
   let x = g.load!(t, g.element_of!(t, from, i))
   g.store!(t, x, g.element_of!(t, to, j))
   unit()
 
 # At the end of an input: puts a new variable where the next inputs find it.
-fn keep_variable(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
+fn keep_variable(g: inout Gen, p: Prog, args: [ast.Arg]) -> Value | Error:
   let e = args[0].value
   let n = match e.kind:
     n: Name -> n
@@ -6699,8 +6699,8 @@ fn keep_variable(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
     _ -> 0
   let v = expr(g!, p, e, ANY)?
   let changes = args.len() == 3
-  var own = prog.Var(name: n.s, slot: slot, changes: changes, ty: ast.Ty(kind: ()), shown: g.ts.show(v.t), layout: "")
-  let ty = if g.ts.scoped(v.t) or g.ts.holds(v.t) then None else g.ts.lasting(p, v.t, g.modules!)
+  var own = prog.Var(name: n.s, slot: slot, changes: changes, ty: ast.Ty(kind: ()), shown: g.ts.show(v.ty), layout: "")
+  let ty = if g.ts.scoped(v.ty) or g.ts.holds(v.ty) then None else g.ts.lasting(p, v.ty, g.modules!)
   match ty:
     x: ast.Ty:
       own.ty = x
@@ -6708,41 +6708,41 @@ fn keep_variable(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
       g.lost.push!(own)
       return unit()
   var seen = []
-  own.layout = g.ts.layout(v.t, seen!)
+  own.layout = g.ts.layout(v.ty, seen!)
   g.keeps.push!(own)
-  let size = g.ts.size(v.t)
+  let size = g.ts.size(v.ty)
   let to = g.l!("call $rt_repl_slot(l {own.slot}, l {size})")
-  return unit() if v.t == UNIT or v.t == NONE
+  return unit() if v.ty == UNIT or v.ty == NONE
   let x = consume(g!, v, e)?
   g.take!(x)
-  g.store!(x.t, x.r, to)
+  g.store!(x.ty, x.register, to)
   unit()
 # The value of an input, with its type as a comment behind it
-fn show_result(g: inout Gen, p: Prog, e: Expr) -> V | Error:
+fn show_result(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
   let v = expr(g!, p, e, ANY)?
-  return v if v.t == NEVER
-  if v.t != UNIT:
+  return v if v.ty == NEVER
+  if v.ty != UNIT:
     g.show_begin!()
-    g.show!(v.t, v.r, true)
-    g.show_lit!("  # " + g.ts.show(v.t))
+    g.show!(v.ty, v.register, true)
+    g.show_lit!("  # " + g.ts.show(v.ty))
     g.o!("call $rt_show_print()")
   unit()
 
-fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) -> V | Error:
+fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) -> Value | Error:
   let ret = types.get(0) ?? UNIT
   match name:
     "overflows_add" | "overflows_sub" | "overflows_mul":
       let a = expr(g!, p, args[0].value, ANY)?
-      let b = expr_ty(g!, p, args[1].value, a.t)?
-      let e = exact(g!, a.t, name[10..13], a.r, b.r)
+      let b = expr_ty(g!, p, args[1].value, a.ty)?
+      let e = exact(g!, a.ty, name[10..13], a.register, b.register)
       let r = g.l!("extuw " + e.bad)
-      return V(t: BOOL, r: r)
+      return Value(ty: BOOL, register: r)
     "exit_cancel":
       let scope = expr(g!, p, args[0].value, ANY)?
       let id = expr_ty(g!, p, args[1].value, INT)?
-      let state = g.cell!(scope.r, 16)
-      let r = g.l!("call $rt_exit_cancel(l {state}, l {id.r})")
-      return V(t: BOOL, r: r)
+      let state = g.cell!(scope.register, 16)
+      let r = g.l!("call $rt_exit_cancel(l {state}, l {id.register})")
+      return Value(ty: BOOL, register: r)
     "assume":
       let pos = args[0].value.pos
       if g.testing:
@@ -6752,10 +6752,10 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
         let from = g.fs[g.top].cleanups.len()
         let fits = expr_ty(g!, p, args[0].value, BOOL)?
         let c = g.close!(from, fits)
-        g.o!("call $rt_assumed(l {c.r})")
+        g.o!("call $rt_assumed(l {c.register})")
         let yes = g.label!()
         let no = g.label!()
-        g.jnz!(c.r, yes, no)
+        g.jnz!(c.register, yes, no)
         g.place!(no)
         if own:
           g.cleanup!(0, 0)
@@ -6785,19 +6785,19 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       var given = []
       for a in args:
         let n = expr_ty(g!, p, a.value, INT)?
-        given.push!("l " + n.r)
+        given.push!("l " + n.register)
       let call = "call $rt_{name}({given.join(", ")})"
-      return V(t: ret, r: g.l!(call)) if ret != UNIT
+      return Value(ty: ret, register: g.l!(call)) if ret != UNIT
       g.o!(call)
       return unit()
     "test_printed":
       let s = expr_ty(g!, p, args[0].value, STR)?
-      g.o!("call $rt_test_printed(l {s.r})")
+      g.o!("call $rt_test_printed(l {s.register})")
       return unit()
     "pool_place":
       let n = expr_ty(g!, p, args[0].value, INT)?
       let s = g.slot!(24)
-      g.o!("call $rt_pool_place(l {s}, l {n.r})")
+      g.o!("call $rt_pool_place(l {s}, l {n.register})")
       let v = g.val(STR, s, 0)
       return g.temp!(v)
     "chan_send":
@@ -6807,12 +6807,12 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.take!(v)
       let wait = expr_ty(g!, p, args[2].value, BOOL)?
       let s = g.slot_for!(ret)
-      g.store!(ret, v.r, s)
+      g.store!(ret, v.register, s)
       # The channel may outlive any arena.
       let old = g.l!("call $rt_arena_set(l 0)")
       g.leave_arena!(ret, s)
       g.o!("call $rt_arena_set(l {old})")
-      let r = g.l!("call $rt_chan_send(l {ch.r}, l {s}, l {wait.r})")
+      let r = g.l!("call $rt_chan_send(l {ch.register}, l {s}, l {wait.register})")
       let sent = g.label!()
       let kept = g.label!()
       g.jnz!(r, kept, sent)
@@ -6820,20 +6820,20 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.drop_at!(ret, s)
       g.jmp!(sent)
       g.place!(sent)
-      return V(t: INT, r: r)
+      return Value(ty: INT, register: r)
     "lock_new" | "lock_set" | "arc_new":
       let at = args.len() - 1
       let x = expr_ty(g!, p, args[at].value, ret)?
       let v = consume(g!, x, args[at].value)?
       g.take!(v)
       let s = g.slot_for!(ret)
-      g.store!(ret, v.r, s)
+      g.store!(ret, v.register, s)
       let old = g.l!("call $rt_arena_set(l 0)")
       g.leave_arena!(ret, s)
       g.o!("call $rt_arena_set(l {old})")
       if name == "lock_set":
         let ch = expr(g!, p, args[0].value, ANY)?
-        g.o!("call $rt_lock_set(l {ch.r}, l {s})")
+        g.o!("call $rt_lock_set(l {ch.register}, l {s})")
         return unit()
       let t = g.ts.chan!(ret)
       g.ts.check!(p, t, Pos())?
@@ -6848,17 +6848,17 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
     "arc_same":
       let a = expr(g!, p, args[0].value, ANY)?
       let b = expr(g!, p, args[1].value, ANY)?
-      return V(t: BOOL, r: g.l!("call $rt_arc_same(l {a.r}, l {b.r})"))
+      return Value(ty: BOOL, register: g.l!("call $rt_arc_same(l {a.register}, l {b.register})"))
     "lock_run":
       let ch = expr(g!, p, args[0].value, ANY)?
       let f = expr(g!, p, args[1].value, ANY)?
       let at = expr_ty(g!, p, args[2].value, STR)?
       let held = g.slot!(64)
-      let of = g.ts.part(ch.t, 0)
-      let changes = g.ts.all[f.t].modes[0] == ast.INOUT
-      let place = g.l!("call $rt_lock_enter(l {held}, l {ch.r}, l {Int(changes)}, l {at.r})")
-      let code = g.l!("loadl " + f.r)
-      let env = g.cell!(f.r, 8)
+      let of = g.ts.part(ch.ty, 0)
+      let changes = g.ts.all[f.ty].modes[0] == ast.INOUT
+      let place = g.l!("call $rt_lock_enter(l {held}, l {ch.register}, l {Int(changes)}, l {at.register})")
+      let code = g.l!("loadl " + f.register)
+      let env = g.cell!(f.register, 8)
       let given = if changes then emit.Pass(t: ARENA, r: place) else emit.Pass(t: of, r: g.load!(of, place))
       let r = g.emit_call!(code, env, [given], ret)
       if ret == UNIT or ret == NEVER:
@@ -6883,7 +6883,7 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       return g.temp!(made)
     "task_told":
       let ch = expr(g!, p, args[0].value, ANY)?
-      g.o!("call $rt_task_told(l {ch.r})")
+      g.o!("call $rt_task_told(l {ch.register})")
       return unit()
     "task_give":
       let x = expr_ty(g!, p, args[1].value, ret)?
@@ -6891,19 +6891,19 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.take!(v)
       let s = g.slot_for!(ret)
       if ret != UNIT:
-        g.store!(ret, v.r, s)
+        g.store!(ret, v.register, s)
         let old = g.l!("call $rt_arena_set(l 0)")
         g.leave_arena!(ret, s)
         g.o!("call $rt_arena_set(l {old})")
       let ch = expr(g!, p, args[0].value, ANY)?
-      g.o!("call $rt_task_give(l {ch.r}, l {s})")
+      g.o!("call $rt_task_give(l {ch.register}, l {s})")
       return unit()
     "task_join":
       let ch = expr(g!, p, args[0].value, ANY)?
       let at = expr_ty(g!, p, args[1].value, STR)?
       let copy = if g.ts.heap(ret) then g.copier!(ret) else "0"
       let s = g.slot_for!(ret)
-      g.o!("call $rt_task_join(l {ch.r}, l {s}, l {copy}, l {at.r})")
+      g.o!("call $rt_task_join(l {ch.register}, l {s}, l {copy}, l {at.register})")
       return unit() if ret == UNIT
       let r = g.load!(ret, s)
       let v = g.val(ret, r, 0)
@@ -6912,7 +6912,7 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let ch = expr(g!, p, args[0].value, ANY)?
       let wait = expr_ty(g!, p, args[1].value, BOOL)?
       let s = g.slot_for!(ret)
-      g.o!("call $rt_chan_recv(l {ch.r}, l {s}, l {wait.r})")
+      g.o!("call $rt_chan_recv(l {ch.register}, l {s}, l {wait.register})")
       let r = g.load!(ret, s)
       let v = g.val(ret, r, 0)
       return g.temp!(v)
@@ -6920,8 +6920,8 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let v = expr(g!, p, args[0].value, ANY)?
       g.uses_limit!("Fs")
       let native = g.version!(p, std_fn(p, "native_Fs_read").expect("the prelude has it"), true)
-      let r = g.l!("call $rt_fs_system(l {v.r}, l $limit_Fs_read, l {native})")
-      return V(t: BOOL, r: r)
+      let r = g.l!("call $rt_fs_system(l {v.register}, l $limit_Fs_read, l {native})")
+      return Value(ty: BOOL, register: r)
     # The bytes of a value for another program, and a value from such bytes
     "send":
       let v = expr(g!, p, args[0].value, ANY)?
@@ -6937,28 +6937,28 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       main.names = p.funs[main.fun].generics.map n => n.s
       main.types = types[1..]
       let sym = g.instance!(p, main)
-      let code = g.l!("loadl " + f.r)
-      return V(t: INT, r: g.l!("call $rt_box_run(l {code}, l {sym}, l {bytes.r}, l {memory.r}, l {time.r}, l {out.r})"))
+      let code = g.l!("loadl " + f.register)
+      return Value(ty: INT, register: g.l!("call $rt_box_run(l {code}, l {sym}, l {bytes.register}, l {memory.register}, l {time.register}, l {out.register})"))
     # Calls that function in the locked process. It captures nothing.
     "box_call":
       # The editor looks at this with types that stand for all.
-      return V(t: ret, r: "0") if g.ts.kind(types[1]) != FN
+      return Value(ty: ret, register: "0") if g.ts.kind(types[1]) != FN
       let v = expr(g!, p, args[0].value, ANY)?
       let code = g.l!("call $rt_box_code()")
       let token = g.ts.part(types[1], 1)
-      let r = g.emit_call!(code, "0", [emit.Pass(t: v.t, r: v.r), emit.Pass(t: token, r: native_of(g!, p, token, Pos(), "")?)], ret)
+      let r = g.emit_call!(code, "0", [emit.Pass(t: v.ty, r: v.register), emit.Pass(t: token, r: native_of(g!, p, token, Pos(), "")?)], ret)
       let out = g.val(ret, r, 0)
       return g.temp!(out)
     "eval_run":
       let v = expr_ty(g!, p, args[0].value, STR)?
       let s = g.slot!(24)
-      g.o!("call $rt_eval_run(l {s}, l {v.r})")
+      g.o!("call $rt_eval_run(l {s}, l {v.register})")
       let out = g.val(STR, s, 0)
       return g.temp!(out)
     "take":
       let from = expr_ty(g!, p, args[0].value, STR)?
       let room = expr_ty(g!, p, args[1].value, INT)?
-      g.o!("call $rt_take_from(l {from.r}, l {room.r})")
+      g.o!("call $rt_take_from(l {from.register}, l {room.register})")
       let s = g.slot_for!(ret)
       g.take_part!(ret, s)
       let r = g.load!(ret, s)
@@ -6969,12 +6969,12 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
     "view":
       let v = expr_ty(g!, p, args[0].value, STR)?
       let s = g.slot!(24)
-      let from = g.l!("loadl " + v.r)
-      let n = g.length!(v.r)
+      let from = g.l!("loadl " + v.register)
+      let n = g.length!(v.register)
       g.store_int!(from, s)
       g.store_int!(n, g.add!(s, 8))
       g.store_int!("0", g.add!(s, 16))
-      return V(t: STR, r: s)
+      return Value(ty: STR, register: s)
     "replace":
       let x = expr_ty(g!, p, args[1].value, ret)?
       let v = consume(g!, x, args[1].value)?
@@ -6982,12 +6982,12 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let l = changed(g!, p, args[0].value)?
       # The place of the variable, once more for its arena: the argument above only has the address.
       let root = place_root(g!, args[0].value)?
-      var old = g.load!(ret, l.r)
+      var old = g.load!(ret, l.register)
       if g.ts.agg(ret):
         let s = g.slot_for!(ret)
         g.store!(ret, old, s)
         old = s
-      g.store!(ret, v.r, l.r)
+      g.store!(ret, v.register, l.register)
       g.bring_home!(ret, old, root)
       let out = g.val(ret, old, 0)
       return g.temp!(out)
@@ -6997,45 +6997,45 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let j = expr_ty(g!, p, args[1].value, INT)?
       let from = changed(g!, p, args[2].value)?
       let i = expr_ty(g!, p, args[3].value, INT)?
-      return move_item(g!, types[1], to.r, j.r, from.r, i.r)
+      return move_item(g!, types[1], to.register, j.register, from.register, i.register)
     "shift_item":
       let l = changed(g!, p, args[0].value)?
       let j = expr_ty(g!, p, args[1].value, INT)?
       let i = expr_ty(g!, p, args[2].value, INT)?
-      return move_item(g!, types[1], l.r, j.r, l.r, i.r)
+      return move_item(g!, types[1], l.register, j.register, l.register, i.register)
     # `n` items that are not there yet
     "room":
       let l = changed(g!, p, args[0].value)?
       let n = expr_ty(g!, p, args[1].value, INT)?
-      g.o!("call $rt_list_new(l {l.r}, l {n.r}, l {str(g.ts.size(types[1]))})")
+      g.o!("call $rt_list_new(l {l.register}, l {n.register}, l {str(g.ts.size(types[1]))})")
       return unit()
     # The list keeps its memory, but has no items any more.
     "forget":
       let l = changed(g!, p, args[0].value)?
-      g.store_int!("0", g.add!(l.r, 8))
+      g.store_int!("0", g.add!(l.register, 8))
       return unit()
     "hash":
       let h = expr(g!, p, args[0].value, ANY)?
       let x = expr(g!, p, args[1].value, ANY)?
-      let r = g.hash_part!(x.t, x.r, h.r)
-      return V(t: ret, r: r)
+      let r = g.hash_part!(x.ty, x.register, h.register)
+      return Value(ty: ret, register: r)
     _ -> ()
   var xs = []
   for a in args:
     if not walk.changed_arg(a.value).has_value():
       let v = expr(g!, p, a.value, ANY)?
-      xs.push!(emit.Pass(t: v.t, r: v.r))
+      xs.push!(emit.Pass(t: v.ty, r: v.register))
     else:
       let v = changed(g!, p, a.value)?
-      xs.push!(emit.Pass(t: ARENA, r: v.r))
+      xs.push!(emit.Pass(t: ARENA, r: v.register))
   let r = g.emit_call!("$rt_" + name, "", xs, ret)
   let v = g.val(ret, r, 0)
   g.temp!(v)
 # The bytes of a value as a text
-fn packed(g: inout Gen, v: V) -> V:
-  let a = g.at_home!(v.t, v.r)
+fn packed(g: inout Gen, v: Value) -> Value:
+  let a = g.at_home!(v.ty, v.register)
   g.o!("call $rt_show_begin()")
-  g.send_part!(v.t, a)
+  g.send_part!(v.ty, a)
   let s = g.slot!(24)
   g.o!("call $rt_show_end(l {s})")
   let out = g.val(STR, s, 0)
@@ -7068,8 +7068,8 @@ fn eval_args(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, po
         for x in given:
           return fail("E118", x.at, "`" + x.label + "` is given twice") if reader.any(names) n => n.starts_with(x.label + ":")
           let v = expr(g!, p, x.value, ANY)?
-          return fail("E113", x.value.pos, "the type of `" + x.label + "` is not known here") if g.ts.open(v.t)
-          names.push!(x.label + ": " + source_of(g, p, v.t, made!, x.value.pos, "`" + x.label + "`")?)
+          return fail("E113", x.value.pos, "the type of `" + x.label + "` is not known here") if g.ts.open(v.ty)
+          names.push!(x.label + ": " + source_of(g, p, v.ty, made!, x.value.pos, "`" + x.label + "`")?)
           let n = Name(s: "eval{values.len()}", mark: prog.SYSTEM, pos: pos)
           bind_value(g!, n, packed(g!, v))
           values.push!(Expr(pos: pos, kind: n))
@@ -7122,7 +7122,7 @@ fn place_root(g: inout Gen, a: Expr) -> Root | Error:
     n: Name -> local_of(g!, n)?.root
     None -> Root()
 
-fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos: Pos) -> Value | Error:
   match n.s:
     "str":
       return fail("E118", pos, "`str` needs a value") if args.is_empty()
@@ -7133,7 +7133,7 @@ fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos
       for i in 0..vs.len():
         if i > 0:
           g.show_lit!(" ")
-        g.show!(vs[i].t, vs[i].r, false)
+        g.show!(vs[i].ty, vs[i].register, false)
       let s = g.slot!(24)
       let old = arena_on(g!, mem)
       g.o!("call $rt_show_end(l {s})")
@@ -7145,10 +7145,10 @@ fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos
       takes(1, args, n.s, pos)?
       return fail("E124", pos, "`dbg` is for debugging and does not work in a release build") if g.release
       let v = expr(g!, p, args[0].value, ANY)?
-      return v if v.t == NEVER
+      return v if v.ty == NEVER
       g.show_begin!()
       g.show_lit!(p.files[pos.file] + ":" + str(pos.line) + ": ")
-      g.show!(v.t, v.r, true)
+      g.show!(v.ty, v.register, true)
       g.o!("call $rt_show_eprint()")
       v
     "print" -> fail("E105", n.pos, "printing needs a capability: take `io: cap Stdio` and call `io.print(...)`; for debugging, use `dbg(x)`")
@@ -7156,7 +7156,7 @@ fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos
       takes(1, args, n.s, pos)?
       let v = expr_ty(g!, p, args[0].value, STR)?
       let at = g.at!(p, pos)
-      g.o!("call $rt_panic(l {at}, l {v.r})")
+      g.o!("call $rt_panic(l {at}, l {v.register})")
       g.o!("hlt")
       g.die!()
       never()
@@ -7167,7 +7167,7 @@ fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos
     _ -> cast(g!, p, n, args, pos)
 
 # Checks that a condition is a `Bool`, and leaves nothing of it in the program.
-fn never_run(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
+fn never_run(g: inout Gen, p: Prog, args: [ast.Arg]) -> Value | Error:
   let pos = args[0].value.pos
   let check = Expr(pos: pos, kind: ast.Call(of: [system(pos, "assert")], args: args))
   expr(g!, p, Expr(pos: pos, kind: ast.If(cond: [Expr(pos: pos, kind: false)], body: [Stmt(pos: pos, kind: check)], other: [])), ANY)
@@ -7190,7 +7190,7 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos, what: Str) -> () | Error:
       let wrong = g.label!()
       let z = alike(g!, p, s, a.pos)?
       let c = compare(g!, b.ops[i], z[0], z[1], a.pos)?
-      g.jnz!(c.r, good, wrong)
+      g.jnz!(c.register, good, wrong)
       g.place!(wrong)
       failed(g!, p, what, b.ops[i], z, pos)
       g.place!(good)
@@ -7202,78 +7202,78 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos, what: Str) -> () | Error:
     sides = both(g!, p, b.sides[0], b.sides[1], ANY, false)?
     sides = alike(g!, p, sides, a.pos)?
     let c = compare(g!, op, sides[0], sides[1], a.pos)?
-    g.jnz!(c.r, ok, bad)
+    g.jnz!(c.register, ok, bad)
     g.leave_call!()
   if op == "":
     let c = expr_ty(g!, p, a, BOOL)?
-    g.jnz!(c.r, ok, bad)
+    g.jnz!(c.register, ok, bad)
   g.place!(bad)
   failed(g!, p, what, op, sides, pos)
   g.place!(ok)
   ()
 # Ends the program after an `assert` or `invariant`, and shows both sides of the comparison `op` if there is one.
-fn failed(g: inout Gen, p: Prog, what: Str, op: Str, sides: [V], pos: Pos):
+fn failed(g: inout Gen, p: Prog, what: Str, op: Str, sides: [Value], pos: Pos):
   g.show_begin!()
   g.show_lit!("{what} failed")
   if op != "":
     g.show_lit!(": ")
-    g.show!(sides[0].t, sides[0].r, true)
+    g.show!(sides[0].ty, sides[0].register, true)
     g.show_lit!(" {op} ")
-    g.show!(sides[1].t, sides[1].r, true)
+    g.show!(sides[1].ty, sides[1].register, true)
   let at = g.at!(p, pos)
   g.o!("call $rt_show_crash(l {at})")
   g.o!("hlt")
 
 # `Int(x)` and the like
-fn cast(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], pos: Pos) -> V | Error:
+fn cast(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], pos: Pos) -> Value | Error:
   let t = types.prim(n.s)
   if t < 0 or not g.ts.is_int(t) and not g.float(t) and t != CHAR and t != DURATION:
     return fail("E101", n.pos, "no function named `" + n.s + "`")
   takes(1, args, n.s, pos)?
   let v = expr(g!, p, args[0].value, ANY)?
-  return fail("E100", pos, types.TO_NUMBER) if v.t == DURATION
+  return fail("E100", pos, types.TO_NUMBER) if v.ty == DURATION
   return fail("E100", pos, types.TO_TIME) if t == DURATION
-  let from = g.ts.all[v.t]
+  let from = g.ts.all[v.ty]
   let to = g.ts.all[t]
   let class = emit.class_of(t)
-  var r = v.r
-  if to.kind == INTEGER and (from.kind == INTEGER or v.t == BOOL or v.t == CHAR):
+  var r = v.register
+  if to.kind == INTEGER and (from.kind == INTEGER or v.ty == BOOL or v.ty == CHAR):
     return resized(g!, p, v, t, pos)
   else if from.kind == INTEGER and t == CHAR:
     return resized(g!, p, v, t, pos)
   else if from.kind == INTEGER:
-    r = g.op!(class, (if from.flag then "sltof " else "ultof ") + v.r)
-  else if g.float(v.t) and to.kind == INTEGER:
+    r = g.op!(class, (if from.flag then "sltof " else "ultof ") + v.register)
+  else if g.float(v.ty) and to.kind == INTEGER:
     # The nearest number of 64 bits, which must fit
     let wide = if t == types.UINT64 then t else INT
-    let n = g.l!(emit.class_of(v.t) + (if t == types.UINT64 then "toui " else "tosi ") + v.r)
-    return resized(g!, p, V(t: wide, r: n), t, pos)
-  else if v.t == SINGLE and t == DOUBLE:
-    r = g.op!("d", "exts " + v.r)
-  else if v.t == DOUBLE and t == SINGLE:
-    r = g.op!("s", "truncd " + v.r)
-  else if not g.ts.same(v.t, t):
-    return fail("E100", pos, "cannot turn `" + g.ts.show(v.t) + "` into `" + g.ts.show(t) + "`" + g.value_hint(v.t))
-  V(t: t, r: r)
+    let n = g.l!(emit.class_of(v.ty) + (if t == types.UINT64 then "toui " else "tosi ") + v.register)
+    return resized(g!, p, Value(ty: wide, register: n), t, pos)
+  else if v.ty == SINGLE and t == DOUBLE:
+    r = g.op!("d", "exts " + v.register)
+  else if v.ty == DOUBLE and t == SINGLE:
+    r = g.op!("s", "truncd " + v.register)
+  else if not g.ts.same(v.ty, t):
+    return fail("E100", pos, "cannot turn `" + g.ts.show(v.ty) + "` into `" + g.ts.show(t) + "`" + g.value_hint(v.ty))
+  Value(ty: t, register: r)
 
 # ------------------------------------------------------------- vectors
 
 # `Simd.splat` and `Simd.load`
-fn simd_static(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
+fn simd_static(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], pos: Pos) -> Value | Error:
   let e = g.ts.part(t, 0)
   let k = g.ts.lane(t)
   if m == "splat" and args.len() == 1:
     let x = expr_ty(g!, p, args[0].value, e)?
-    return g.vec_value!(t, g.op!("v", "splat.{k} {x.r}"))
+    return g.vec_value!(t, g.op!("v", "splat.{k} {x.register}"))
   if m == "load" and args.len() == 2 and (args[1].label == "" or args[1].label == "at"):
     let written = args[0].value.kind is ast.ListOf
     let list = g.ts.list!(e)
     let xs = expr(g!, p, args[0].value, if written then list else ANY)?
     let bytes = e == types.UINT8
-    if not (xs.t == STR and bytes or g.ts.kind(xs.t) == LIST and g.ts.same(g.ts.part(xs.t, 0), e)):
-      return fail("E100", pos, "`" + g.ts.show(t) + "` loads from `[" + g.ts.show(e) + "]`" + (if bytes then " or `Str`" else "") + ", not from `" + g.ts.show(xs.t) + "`")
+    if not (xs.ty == STR and bytes or g.ts.kind(xs.ty) == LIST and g.ts.same(g.ts.part(xs.ty, 0), e)):
+      return fail("E100", pos, "`" + g.ts.show(t) + "` loads from `[" + g.ts.show(e) + "]`" + (if bytes then " or `Str`" else "") + ", not from `" + g.ts.show(xs.ty) + "`")
     let i = expr_ty(g!, p, args[1].value, INT)?
-    let q = lanes_at(g!, p, xs.r, i.r, t, pos)
+    let q = lanes_at(g!, p, xs.register, i.register, t, pos)
     return g.vec_value!(t, g.op!("v", "loadv " + q))
   let name = g.ts.show(t)
   fail("E101", pos, "write `{name}.splat(x)` or `{name}.load(list, at: i)`")
@@ -7292,30 +7292,30 @@ fn lanes_at(g: inout Gen, p: Prog, list: Str, i: Str, t: Int, pos: Pos) -> Str:
   g.element_of!(e, list, i)
 
 # A method of a vector or mask, or NO_METHOD
-fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
-  let t = x.t
+fn simd_method(g: inout Gen, p: Prog, x: Value, m: Str, args: [ast.Arg], pos: Pos) -> Value | Error:
+  let t = x.ty
   let e = g.ts.part(t, 0)
   let mask = g.ts.all[t].flag
   if m == "not" and (mask or g.ts.is_int(e)):
     takes(0, args, m, pos)?
-    let v = g.vec!(x.r)
+    let v = g.vec!(x.register)
     return g.vec_value!(t, g.op!("v", "vnot " + v))
   return mask_method(g!, p, x, m, args, pos) if mask
   match m:
     "eq" | "ne" | "lt" | "le" | "gt" | "ge":
       takes(1, args, m, pos)?
       let y = expr_ty(g!, p, args[0].value, t)?
-      let r = g.lanes!(t, m, x.r, y.r)
+      let r = g.lanes!(t, m, x.register, y.register)
       g.vec_value!(g.ts.simd!(e, true), r)
     "min" | "max":
       takes(1, args, m, pos)?
       let y = expr_ty(g!, p, args[0].value, t)?
-      g.vec_value!(t, g.pick!(g.lanes!(t, if m == "min" then "lt" else "gt", y.r, x.r), y.r, x.r))
+      g.vec_value!(t, g.pick!(g.lanes!(t, if m == "min" then "lt" else "gt", y.register, x.register), y.register, x.register))
     "at" if e == types.UINT8:
       takes(1, args, m, pos)?
       let y = expr_ty(g!, p, args[0].value, t)?
-      let table = g.vec!(x.r)
-      let v = g.vec!(y.r)
+      let table = g.vec!(x.register)
+      let v = g.vec!(y.register)
       g.vec_value!(t, g.op!("v", "vat {table}, {v}"))
     "sum" if g.ts.is_int(e):
       takes(0, args, m, pos)?
@@ -7326,31 +7326,31 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
         "h" -> 32768
         "w" -> 2147483648
         _ -> 0
-      var v = g.vec!(x.r)
+      var v = g.vec!(x.register)
       let signed = half > 0 and g.ts.all[e].flag
       if signed:
         v = g.op!("v", "vxor {v}, " + g.op!("v", "splat.{k} {half}"))
       let r = g.l!("vsum.{k} {v}")
-      V(t: INT, r: if signed then g.l!("sub {r}, {half * g.ts.lanes(t)}") else r)
+      Value(ty: INT, register: if signed then g.l!("sub {r}, {half * g.ts.lanes(t)}") else r)
     "sqrt" | "floor" | "ceil" | "trunc" | "abs" if not g.ts.is_int(e):
       takes(0, args, m, pos)?
-      let v = g.vec!(x.r)
+      let v = g.vec!(x.register)
       g.vec_value!(t, g.op!("v", "v{m}.{g.ts.lane(t)} {v}"))
     "store":
       takes(2, args, m, pos)?
       return fail("E118", pos, "write `v.store(list!, at: i)`") if args[1].label != "" and args[1].label != "at"
       let i = expr_ty(g!, p, args[1].value, INT)?
       let l = changed(g!, p, args[0].value)?
-      if g.ts.kind(l.t) != LIST or not g.ts.same(g.ts.part(l.t, 0), e):
-        return fail("E100", args[0].value.pos, "`" + g.ts.show(t) + "` stores into `[" + g.ts.show(e) + "]`, not into `" + g.ts.show(l.t) + "`")
-      let q = lanes_at(g!, p, l.r, i.r, t, pos)
-      let r = g.vec!(x.r)
+      if g.ts.kind(l.ty) != LIST or not g.ts.same(g.ts.part(l.ty, 0), e):
+        return fail("E100", args[0].value.pos, "`" + g.ts.show(t) + "` stores into `[" + g.ts.show(e) + "]`, not into `" + g.ts.show(l.ty) + "`")
+      let q = lanes_at(g!, p, l.register, i.register, t, pos)
+      let r = g.vec!(x.register)
       g.o!("storev {r}, {q}")
       unit()
     "list":
       takes(0, args, m, pos)?
       let n = g.ts.lanes(t)
-      let v = g.view!(x.r, n)
+      let v = g.view!(x.register, n)
       let s = g.slot!(24)
       let lt = g.ts.list!(e)
       g.copy_part!(lt, s, v)
@@ -7358,39 +7358,39 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
       g.temp!(out)
     "len":
       takes(0, args, m, pos)?
-      V(t: INT, r: str(g.ts.lanes(t)))
+      Value(ty: INT, register: str(g.ts.lanes(t)))
     _ -> NO_METHOD
 
-fn mask_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
+fn mask_method(g: inout Gen, p: Prog, x: Value, m: Str, args: [ast.Arg], pos: Pos) -> Value | Error:
   match m:
     "pick":
       takes(2, args, m, pos)?
-      let e = g.ts.part(x.t, 0)
+      let e = g.ts.part(x.ty, 0)
       let vt = g.ts.simd!(e, false)
       let a = expr_ty(g!, p, args[0].value, vt)?
       let b = expr_ty(g!, p, args[1].value, vt)?
-      g.vec_value!(vt, g.pick!(g.vec!(x.r), a.r, b.r))
+      g.vec_value!(vt, g.pick!(g.vec!(x.register), a.register, b.register))
     "any":
       takes(0, args, m, pos)?
-      let r = g.flag!("vany " + g.vec!(x.r))
-      V(t: BOOL, r: r)
+      let r = g.flag!("vany " + g.vec!(x.register))
+      Value(ty: BOOL, register: r)
     "all":
       takes(0, args, m, pos)?
-      let v = g.vec!(x.r)
+      let v = g.vec!(x.register)
       let a = g.op!("w", "vany " + g.op!("v", "vnot " + v))
       let r = g.flag!("ceqw {a}, 0")
-      V(t: BOOL, r: r)
+      Value(ty: BOOL, register: r)
     "bits" | "count":
       takes(0, args, m, pos)?
-      let v = g.vec!(x.r)
-      let k = match g.ts.lane(x.t):
+      let v = g.vec!(x.register)
+      let k = match g.ts.lane(x.ty):
         "s" -> "w"
         "d" -> "l"
         k: Str -> k
       var r = g.flag!("vbits.{k} {v}")
       if m == "count":
         r = g.l!("popcnt " + r)
-      V(t: INT, r: r)
+      Value(ty: INT, register: r)
     _ -> NO_METHOD
 
 # ------------------------------------------------------------- C
@@ -7439,7 +7439,7 @@ fn c_known(c: prog.CTy, name: Str, what: Str, pos: Pos) -> () | Error:
     return fail("E132", pos, "`{name}` cannot be called from Water: {what} is a `{c.name}`{c.why}")
   ()
 
-fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem: Local, pos: Pos) -> Value | Error:
   if mem.found():
     return fail("E105", pos, "C code allocates its own memory, so `in: " + mem.name + "` has no effect here")
   for c in f.params:
@@ -7525,9 +7525,9 @@ fn token_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
   let n = e.kind
   return -1 if not (n is Name and n.s != "None" or n is ast.Member)
   let v = expr(g!, p, e, ANY)?
-  if g.is_id(v.t, prog.FFI_ID) then v.t else -1
+  if g.is_id(v.ty, prog.FFI_ID) then v.ty else -1
 
-fn call_direct(g: inout Gen, f: prog.CFun, xs: [CArg]) -> V:
+fn call_direct(g: inout Gen, f: prog.CFun, xs: [CArg]) -> Value:
   let args = xs.map(x => x.class + " " + x.r).join(", ")
   let call = "call ${f.sym}({args})"
   match f.ret.kind:
@@ -7536,18 +7536,18 @@ fn call_direct(g: inout Gen, f: prog.CFun, xs: [CArg]) -> V:
       unit()
     prog.CKind.Bool:
       let r = g.l!("extub " + g.op!("w", call))
-      V(t: BOOL, r: r)
+      Value(ty: BOOL, register: r)
     prog.CKind.Int:
       if f.ret.bits == 64:
         let r = g.l!(call)
-        return V(t: c_scalar(f.ret), r: r)
+        return Value(ty: c_scalar(f.ret), register: r)
       # Every smaller integer fits in an Int.
       let r = g.l!(emit.extend_op(c_scalar(f.ret)) + " " + g.op!("w", call))
-      V(t: INT, r: r)
+      Value(ty: INT, register: r)
     _:
       let t = c_scalar(f.ret)
       let r = g.op!(emit.class_of(t), call)
-      V(t: t, r: r)
+      Value(ty: t, register: r)
 
 fn c_line(g: inout Gen, l: Str):
   g.cdefs += "c {l}\n"
@@ -7618,20 +7618,20 @@ fn c_plain(g: Gen, t: Int) -> Bool:
   return false if g.ts.kind(t) != STRUCT or g.ts.all[t].fields.is_empty()
   not reader.any(g.ts.all[t].fields) x => not c_plain(g, x.ty)
 # Makes sure that an integer fits a C type, and returns its class for a call.
-fn c_int(g: inout Gen, p: Prog, v: V, to: Int, pos: Pos) -> Str | Error:
-  return fail("E100", pos, "expected an integer, found `" + g.ts.show(v.t) + "`") if not g.ts.is_int(v.t)
-  if not g.ts.same(v.t, to):
-    let r = g.wrap!(to, v.r)
+fn c_int(g: inout Gen, p: Prog, v: Value, to: Int, pos: Pos) -> Str | Error:
+  return fail("E100", pos, "expected an integer, found `" + g.ts.show(v.ty) + "`") if not g.ts.is_int(v.ty)
+  if not g.ts.same(v.ty, to):
+    let r = g.wrap!(to, v.register)
     let at = g.at!(p, pos)
-    let signs = if (v.t == types.UINT64) != (to == types.UINT64) then "1" else "0"
-    g.o!("call $rt_fits(l {at}, l {v.r}, l {r}, l {signs})")
+    let signs = if (v.ty == types.UINT64) != (to == types.UINT64) then "1" else "0"
+    g.o!("call $rt_fits(l {at}, l {v.register}, l {r}, l {signs})")
   if g.ts.size(to) == 8 then "l" else "w"
 
 # The address of a C function that calls a Water function. A function that captures something is only there while the C function
 # that gets it runs.
-fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> CArg | Error:
-  let parts = g.ts.all[v.t].parts
-  let modes = g.ts.all[v.t].modes
+fn callback(g: inout Gen, p: Prog, v: Value, sig: prog.CTy, home: Str, pos: Pos) -> CArg | Error:
+  let parts = g.ts.all[v.ty].parts
+  let modes = g.ts.all[v.ty].modes
   let ret = parts[parts.len() - 1]
   let n = sig.inner.len() - 1
   var cs = []
@@ -7659,7 +7659,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
     var want = cs
     want.push!(cret)
     let t = g.ts.function!(cs.map(c => ast.LET), want)
-    return fail("E100", pos, "C needs `" + g.ts.show(t) + "` here, found `" + g.ts.show(v.t) + "`; the function may also take `cap Ffi.Unsafe` last")
+    return fail("E100", pos, "C needs `" + g.ts.show(t) + "` here, found `" + g.ts.show(v.ty) + "`; the function may also take `cap Ffi.Unsafe` last")
   var xs = []
   let site = g.id!()
   let id = str(site)
@@ -7685,11 +7685,11 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
     xs.push!(emit.Pass(t: w, r: r))
   if skip == 1:
     xs.push!(emit.Pass(t: parts[n], r: native_cap(g!, p, parts[n], pos, "")?))
-  let known = g.code.has(v.r)
+  let known = g.code.has(v.register)
   var code = ""
   var env = "0"
   if known:
-    code = g.code[v.r]
+    code = g.code[v.register]
   else:
     let found = g.l!("call $rt_cb_find(l {id}, l {at})")
     code = g.l!("loadl " + found)
@@ -7698,7 +7698,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   let r = g.emit_call!(code, env, xs, ret)
   g.o!("call $rt_arena_set(l {old})")
   if g.ts.is_int(ret):
-    c_int(g!, p, V(t: ret, r: r), cret, pos)?
+    c_int(g!, p, Value(ty: ret, register: r), cret, pos)?
   var class = ""
   if direct and cret != UNIT:
     class = if cret == BOOL or g.ts.is_int(cret) and g.ts.size(cret) < 8 then "w " else emit.class_of(cret) + " "
@@ -7711,7 +7711,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   let list = if direct then params.join(", ") else "l %a, l %r"
   close_export(g!, (if direct then "" else "export ") + "function {class}$callback{id}({list})")
   if not known:
-    g.lent_fns.push!(emit.LentFn(slot: g.slot!(24), site: site, value: v.r))
+    g.lent_fns.push!(emit.LentFn(slot: g.slot!(24), site: site, value: v.register))
   return CArg(class: "l", r: "$callback" + id) if direct
   # C calls this function, which puts the arguments into cells.
   c_head(g!)
@@ -7750,10 +7750,10 @@ fn c_extra(g: inout Gen, p: Prog, e: Expr, home: Str) -> CArg | Error:
   let u = e.kind
   return c_arg(g!, p, e, any, home) if u is ast.Un and u.op == "!"
   let v = expr(g!, p, e, ANY)?
-  return CArg(class: "l", r: v.r) if g.ts.is_int(v.t) or v.t == BOOL or v.t == CHAR
-  return CArg(class: "d", r: v.r) if v.t == DOUBLE
-  if v.t == SINGLE:
-    let r = g.op!("d", "exts " + v.r)
+  return CArg(class: "l", r: v.register) if g.ts.is_int(v.ty) or v.ty == BOOL or v.ty == CHAR
+  return CArg(class: "d", r: v.register) if v.ty == DOUBLE
+  if v.ty == SINGLE:
+    let r = g.op!("d", "exts " + v.register)
     return CArg(class: "d", r: r)
   c_pointer(g!, p, v, e, any.inner[0], true, home)
 # An argument for a parameter of the type `t`. A struct is an address here.
@@ -7784,34 +7784,34 @@ fn c_arg(g: inout Gen, p: Prog, e: Expr, t: prog.CTy, home: Str) -> CArg | Error
             return fail("E104", e.pos, "this C function may change the text, so it needs a copy") if not t.flag
             return fail("E100", e.pos, "this C pointer needs " + c_wants(g, to) + ", not a text") if not (to.kind is prog.CKind.Void or to.kind is prog.CKind.Int and to.bits == 8)
             let v = expr_ty(g!, p, call.args[0].value, STR)?
-            return CArg(class: "l", r: g.l!("loadl " + v.r))
+            return CArg(class: "l", r: g.l!("loadl " + v.register))
         _ -> ()
       let v = expr(g!, p, e, ANY)?
-      return callback(g!, p, v, to, home, e.pos) if g.ts.kind(v.t) == FN and to.kind is prog.CKind.Fn
+      return callback(g!, p, v, to, home, e.pos) if g.ts.kind(v.ty) == FN and to.kind is prog.CKind.Fn
       c_pointer(g!, p, v, e, to, t.flag, home)
     prog.CKind.Int:
       let to = c_scalar(t)
       let v = expr(g!, p, e, if walk.is_lit(e) then to else ANY)?
       let class = c_int(g!, p, v, to, e.pos)?
-      CArg(class: class, r: v.r)
+      CArg(class: class, r: v.register)
     prog.CKind.Struct:
       let to = c_struct(g!, p, t.name, home)
       let v = expr(g!, p, e, ANY)?
-      if not c_twin(g, v.t, to):
-        return fail("E100", e.pos, "expected `" + g.ts.show(to) + "`, found `" + g.ts.show(v.t) + "`")
-      CArg(class: "l", r: v.r)
+      if not c_twin(g, v.ty, to):
+        return fail("E100", e.pos, "expected `" + g.ts.show(to) + "`, found `" + g.ts.show(v.ty) + "`")
+      CArg(class: "l", r: v.register)
     _:
       let to = c_scalar(t)
       let v = expr_ty(g!, p, e, to)?
-      CArg(class: if to == BOOL then "w" else emit.class_of(to), r: v.r)
+      CArg(class: if to == BOOL then "w" else emit.class_of(to), r: v.register)
 
 # A value for a pointer parameter. C gets a copy of a string, with a zero at the end. The copy lives until the block around the call
 # ends, because C may keep it or return an address inside it.
-fn c_pointer(g: inout Gen, p: Prog, v: V, e: Expr, to: prog.CTy, fixed: Bool, home: Str) -> CArg | Error:
-  let kind = g.ts.kind(v.t)
-  return CArg(class: "l", r: v.r) if v.t == PTR
-  return CArg(class: "l", r: "0") if v.t == NONE
-  if v.t == STR and (to.kind is prog.CKind.Void or to.kind is prog.CKind.Int and to.bits == 8):
+fn c_pointer(g: inout Gen, p: Prog, v: Value, e: Expr, to: prog.CTy, fixed: Bool, home: Str) -> CArg | Error:
+  let kind = g.ts.kind(v.ty)
+  return CArg(class: "l", r: v.register) if v.ty == PTR
+  return CArg(class: "l", r: "0") if v.ty == NONE
+  if v.ty == STR and (to.kind is prog.CKind.Void or to.kind is prog.CKind.Int and to.bits == 8):
     let s = e.kind
     if s is ast.Text:
       let text = reader.unescape(s.text)
@@ -7820,16 +7820,16 @@ fn c_pointer(g: inout Gen, p: Prog, v: V, e: Expr, to: prog.CTy, fixed: Bool, ho
         return CArg(class: "l", r: d)
     let at = g.at!(p, e.pos)
     let slot = g.text_pool!()
-    let r = g.l!("call $rt_c_str(l {slot}, l {at}, l {v.r})")
+    let r = g.l!("call $rt_c_str(l {slot}, l {at}, l {v.register})")
     return CArg(class: "l", r: r)
   if kind == LIST:
-    let item = g.ts.part(v.t, 0)
+    let item = g.ts.part(v.ty, 0)
     if c_same(g!, p, item, to, home):
       return fail("E104", e.pos, "this C function may change the list; pass a variable with `!`: `f(x!)`") if not fixed
-      let r = g.l!("loadl " + v.r)
+      let r = g.l!("loadl " + v.register)
       return CArg(class: "l", r: r)
   return fail("E132", e.pos, "this parameter is not a function pointer in the C header") if kind == FN
-  fail("E100", e.pos, "this C pointer needs " + c_wants(g, to) + ", not `" + g.ts.show(v.t) + "`")
+  fail("E100", e.pos, "this C pointer needs " + c_wants(g, to) + ", not `" + g.ts.show(v.ty) + "`")
 
 # Whether `t` has the memory layout of what a C pointer points to.
 fn c_same(g: inout Gen, p: Prog, t: Int, to: prog.CTy, home: Str) -> Bool:
@@ -7867,26 +7867,26 @@ fn c_wants(g: Gen, to: prog.CTy) -> Str:
   "a `CPtr`, `None`, or `x!` for a `{name}` or `[{name}]`"
 
 # `ffi.load<T>(p)` and `ffi.store(p, value)`
-fn c_memory(g: inout Gen, p: Prog, m: Str, given: [Int], args: [ast.Arg], pos: Pos) -> V | Error:
+fn c_memory(g: inout Gen, p: Prog, m: Str, given: [Int], args: [ast.Arg], pos: Pos) -> Value | Error:
   let load = m == "load"
   return fail("E118", pos, "write `ffi.load<Type>(pointer)`") if load and (given.len() != 1 or args.len() != 1)
   if not load and (not given.is_empty() or args.len() != 2):
     return fail("E118", pos, "write `ffi.store(pointer, value)`")
   var v = unit()
   if load:
-    v.t = given[0]
+    v.ty = given[0]
   else:
     v = expr(g!, p, args[1].value, ANY)?
-  let t = v.t
+  let t = v.ty
   if not c_plain(g, t):
     return fail("E100", pos, "only numbers, `Bool`, `CPtr` and structs of these have the same form in C, not `" + g.ts.show(t) + "`")
   let q = expr_ty(g!, p, args[0].value, PTR)?
   let at = g.at!(p, pos)
-  g.o!("call $rt_null(l {at}, l {q.r})")
+  g.o!("call $rt_null(l {at}, l {q.register})")
   if not load:
-    g.store!(t, v.r, q.r)
+    g.store!(t, v.register, q.register)
     return unit()
-  let r = g.load!(t, q.r)
+  let r = g.load!(t, q.register)
   return g.val(t, r, 0) if not g.ts.agg(t)
   let s = g.slot_for!(t)
   g.store!(t, r, s)
