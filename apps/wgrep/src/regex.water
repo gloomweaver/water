@@ -15,10 +15,6 @@ import pcre
 # With more needles than this, one look at each byte is quicker.
 const MANY = 12
 
-const NO = 0
-const YES = 1
-const MAYBE = 2
-
 struct Options:
   flags: syntax.Flags = syntax.Flags(lines: true, wide: true)
   size: Int = 200000
@@ -51,9 +47,8 @@ struct Regex:
   many: Str = ""  # all of several needles, for `words.find`. Empty if that is not worth it.
   exact: Bool = false  # there is one needle, and it is all there is
   sure: Bool = false  # a needle is always a match
-  whole: Bool = false  # there is one needle, which must be a word of its own
+  edges: [Int] = []  # Not empty if there is one needle between two places, as in `\bfoo\b` or with `-w`: which ones
   letter: Bool = false  # there is one needle, and it is only the first byte of a letter outside of ASCII
-  unicode: Bool = false  # and words can have other letters than those of ASCII
   tree: syntax.Node
   size: Int  # how many states an automaton may have
   pcre: pcre.Pattern? = None  # Then PCRE2 does all of the work, and the rest means nothing.
@@ -66,14 +61,12 @@ struct Regex:
     let sure = exact or tree.kind == syntax.ANY and tree.kids.all k => not needle.fixed(k).is_empty()
     let k = tree.kids
     let last = k.len() - 1
-    let unicode = last > 1 and k[0].n == syntax.WORD_START_HALF + syntax.UNICODE
-    let edges = last > 1 and k[0].kind == syntax.LOOK and k[last].kind == syntax.LOOK and (unicode or k[0].n == syntax.WORD_START_HALF) and k[last].n == k[0].n + 1
-    let whole = edges and found.len() == 1 and names.len() == 1 and needle.fixed(syntax.all_of(k[1..last])) == r[0]
+    let whole = last > 1 and [k[0], k[last]].all(x => x.kind == syntax.LOOK and x.n >= syntax.WORD) and found.len() == 1 and names.len() == 1 and needle.fixed(syntax.all_of(k[1..last])) == r[0]
     # Few texts are found sooner one after the other, and one in either case costs about as much as two others. Two bytes alone are in too many places.
     let cost = r.fold(0) (n, x) => n + if x.any(b => b & needle.FOLD != 0) then 2 else 1
     let many = if cost > 5 and r.all(x => x.len() > 2) then words.new(r) else ""
     let letter = r.len() == 1 and r[0].len() == 1 and needle.low(r[0][0]) > 127
-    Regex(nfa: n, names: names, letter: letter, needle: found, many: many, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree, size: size)
+    Regex(nfa: n, names: names, letter: letter, needle: found, many: many, exact: exact, sure: sure, edges: if whole then [k[0].n, k[last].n] else [], tree: tree, size: size)
   fn work(self, c: cap pcre.Pcre) -> Work:
     let p = self.pcre
     Work(dfa: engine.Dfa.new(self.nfa, false), matcher: engine.Matcher.new(self.nfa), room: if p is pcre.Pattern then c.work(p) else pcre.Room())
@@ -96,7 +89,9 @@ struct Regex:
   # The first line from `from` on, which is the start of a line, that has a match. It has no newline at its end.
   fn line(self, w: inout Work, text: Str, from: Int) -> Span?:
     var at = from
-    return self.word_line(w!, text, from) if self.whole
+    if self.edges.len() > 0:
+      let i = self.place(text, from)
+      return if i < 0 then None else line_around(text, i, from)
     let many = self.many != "" and not w.crowded
     if (self.needle.len() > 0 or many) and not w.dense:
       while at < text.len():
@@ -141,28 +136,12 @@ struct Regex:
       at = l.to + 1
     n
 
-  # `line` for a needle that must be a word of its own
-  fn word_line(self, w: inout Work, text: Str, from: Int) -> Span?:
-    var start = from  # of a line
-    var at = from
-    while at < text.len():
-      let i = self.needle[0].find(text, at)
-      return None if i < 0
-      let c = self.alone(text, i)
-      at = i + 1
-      continue if c == NO
-      let l = line_around(text, i, start)
-      return l if c == YES or self.matches(w!, text[l.from..self.bare(text, l)])
-      start = l.to + 1
-      at = start
-    None
-  # Whether the needle at `i` is a word of its own. Letters outside of ASCII are for others to decide.
-  fn alone(self, text: Str, i: Int) -> Int:
-    let end = i + self.needle[0].bytes.len()
-    let before = if i > 0 then Int(text[i - 1]) else 10
-    let after = if end < text.len() then Int(text[end]) else 10
-    return NO if engine.is_word(before) or engine.is_word(after)
-    if self.unicode and (before > 127 or after > 127) then MAYBE else YES
+  # Where the only needle is first, between its places if there are any
+  fn place(self, text: Str, from: Int) -> Int:
+    var i = self.needle[0].find(text, from)
+    while i >= 0 and self.edges.len() > 0 and not (self.nfa.holds(self.edges[0], text, i) and self.nfa.holds(self.edges[1], text, i + self.needle[0].bytes.len())):
+      i = self.needle[0].find(text, i + 1)
+    i
 
   # Where a line ends for the pattern: `\r` can belong to its end.
   fn bare(self, text: Str, l: Span) -> Int:
@@ -216,14 +195,9 @@ struct Regex:
     if p is pcre.Pattern:
       let g = self.ask(w!, p, text, w.base, from, self.names.len())
       return span_of(g)
-    var at = from
-    while self.exact or self.whole:
-      let i = self.needle[0].find(text, at)
-      return None if i < 0
-      let c = if self.exact then YES else self.alone(text, i)
-      return Span(from: i, to: i + self.needle[0].bytes.len()) if c == YES
-      break if c == MAYBE
-      at = i + 1
+    if self.exact or self.edges.len() > 0:
+      let i = self.place(text, from)
+      return if i < 0 then None else Span(from: i, to: i + self.needle[0].bytes.len())
     # One automaton finds the end, and the other one goes back from there.
     let end = w.dfa.find!(self.nfa, text, from, false, false)
     return None if end == engine.NONE
@@ -322,6 +296,12 @@ test "lines with letters of another alphabet":
   for some in ["abc\n", "abc\n".repeat(500) + "жλx\n", "жλ\nλx\nжx\n", "ж\n"]:
     let ls = (some.repeat(40_000 / some.len()) + "ὠx").split("\n")
     assert lines("\\p{{Greek}}", ls.join("\n")) == ls.filter(l => l.contains("λ") or l.contains("ὠ")).join("|")
+test "words next to letters of another alphabet":
+  let text = "жон\nон\nон-он\nxон\nона\n…он"
+  for pattern in ["\\bон\\b", "\\b{{start}}он\\b{{end}}", "\\b{{start-half}}он\\b{{end-half}}"]:
+    assert build(pattern, Options())?.edges.len() == 2
+    assert lines(pattern, text) == "он|он-он|…он"
+  assert lines("\\Bон\\B", "жон\nжонж") == "жонж"
 test "lines with a letter" (places: [Int]):
   var text = ""
   for p in places:

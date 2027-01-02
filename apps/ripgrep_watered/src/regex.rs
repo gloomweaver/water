@@ -11,10 +11,6 @@ use crate::wstd::regex_words as words;
 // With more needles than this, one look at each byte is quicker.
 const MANY: usize = 12;
 
-const NO: Int = 0;
-const YES: Int = 1;
-const MAYBE: Int = 2;
-
 #[derive(Clone, Copy)]
 pub struct Span {
     pub from: Int,
@@ -45,9 +41,8 @@ pub struct Regex {
     many: Str, // all of several needles, for `words::find`. Empty if that is not worth it.
     exact: bool, // there is one needle, and it is all there is
     sure: bool, // a needle is always a match
-    whole: bool, // there is one needle, which must be a word of its own
+    edges: Vec<Int>, // Not empty if there is one needle between two places, as in `\bfoo\b` or with `-w`: which ones
     letter: bool, // there is one needle, and it is only the first byte of a letter outside of ASCII
-    unicode: bool, // and words can have other letters than those of ASCII
     tree: syntax::Node,
     size: Int,                       // how many states an automaton may have
     pub pcre: Option<pcre::Pattern>, // Then PCRE2 does all of the work, and the rest means nothing.
@@ -72,13 +67,10 @@ impl Regex {
             || tree.kind == syntax::ANY && tree.kids.iter().all(|k| !needle::fixed(k).is_empty());
         let k = &tree.kids;
         let last = k.n() - 1;
-        let unicode = last > 1 && k[0].n == syntax::WORD_START_HALF + syntax::UNICODE;
-        let edges = last > 1
-            && k[0].kind == syntax::LOOK
-            && k[u(last)].kind == syntax::LOOK
-            && (unicode || k[0].n == syntax::WORD_START_HALF)
-            && k[u(last)].n == k[0].n + 1;
-        let whole = edges
+        let whole = last > 1
+            && [&k[0], &k[u(last)]]
+                .iter()
+                .all(|x| x.kind == syntax::LOOK && x.n >= syntax::WORD)
             && found.len() == 1
             && names.len() == 1
             && needle::fixed(&syntax::all_of(k.cut(1, last).to_vec())) == r[0];
@@ -105,8 +97,11 @@ impl Regex {
             many,
             exact,
             sure,
-            whole,
-            unicode,
+            edges: if whole {
+                vec![k[0].n, k[u(last)].n]
+            } else {
+                vec![]
+            },
             tree: tree.clone(),
             size,
             pcre: None,
@@ -168,8 +163,13 @@ impl Regex {
     // The first line from `from` on, which is the start of a line, that has a match. It has no newline at its end.
     pub fn line(&self, w: &mut Work, text: &[u8], from: Int) -> Option<Span> {
         let mut at = from;
-        if self.whole {
-            return self.word_line(w, text, from);
+        if !self.edges.is_empty() {
+            let i = self.place(text, from);
+            return if i < 0 {
+                None
+            } else {
+                Some(line_around(text, i, from))
+            };
         }
         let many = !self.many.is_empty() && !w.crowded;
         if (!self.needle.is_empty() || many) && !w.dense {
@@ -250,46 +250,19 @@ impl Regex {
         n
     }
 
-    // `line` for a needle that must be a word of its own
-    fn word_line(&self, w: &mut Work, text: &[u8], from: Int) -> Option<Span> {
-        let mut start = from; // of a line
-        let mut at = from;
-        while at < text.n() {
-            let i = self.needle[0].find(text, at);
-            if i < 0 {
-                return None;
-            }
-            let c = self.alone(text, i);
-            at = i + 1;
-            if c == NO {
-                continue;
-            }
-            let l = line_around(text, i, start);
-            if c == YES || self.matches(w, text.cut(l.from, self.bare(text, l))) {
-                return Some(l);
-            }
-            start = l.to + 1;
-            at = start;
+    // Where the only needle is first, between its places if there are any
+    fn place(&self, text: &[u8], from: Int) -> Int {
+        let mut i = self.needle[0].find(text, from);
+        while i >= 0
+            && !self.edges.is_empty()
+            && !(self.nfa.holds(self.edges[0], text, i)
+                && self
+                    .nfa
+                    .holds(self.edges[1], text, i + self.needle[0].bytes.n()))
+        {
+            i = self.needle[0].find(text, i + 1);
         }
-        None
-    }
-    // Whether the needle at `i` is a word of its own. Letters outside of ASCII are for others to decide.
-    fn alone(&self, text: &[u8], i: Int) -> Int {
-        let end = i + self.needle[0].bytes.n();
-        let before = if i > 0 { text[u(i - 1)] as Int } else { 10 };
-        let after = if end < text.n() {
-            text[u(end)] as Int
-        } else {
-            10
-        };
-        if engine::is_word(before) || engine::is_word(after) {
-            return NO;
-        }
-        if self.unicode && (before > 127 || after > 127) {
-            MAYBE
-        } else {
-            YES
-        }
+        i
     }
 
     // Where a line ends for the pattern: `\r` can belong to its end.
@@ -378,23 +351,16 @@ impl Regex {
         if let Some(p) = &self.pcre {
             return span_of(&self.ask(w, p, text, w.base, from, self.names.n()));
         }
-        let mut at = from;
-        while self.exact || self.whole {
-            let i = self.needle[0].find(text, at);
-            if i < 0 {
-                return None;
-            }
-            let c = if self.exact { YES } else { self.alone(text, i) };
-            if c == YES {
-                return Some(Span {
+        if self.exact || !self.edges.is_empty() {
+            let i = self.place(text, from);
+            return if i < 0 {
+                None
+            } else {
+                Some(Span {
                     from: i,
                     to: i + self.needle[0].bytes.n(),
-                });
-            }
-            if c == MAYBE {
-                break;
-            }
-            at = i + 1;
+                })
+            };
         }
         // One automaton finds the end, and the other one goes back from there.
         let end = w.dfa.find(&self.nfa, text, from, false, false);
