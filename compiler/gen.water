@@ -6733,290 +6733,76 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let b = expr_ty(g!, p, args[1].value, a.t)?
       let e = exact(g!, a.t, name[10..13], a.r, b.r)
       let r = g.l!("extuw " + e.bad)
-      return V(t: BOOL, r: r)
+      V(t: BOOL, r: r)
+    "assume" -> assume(g!, p, args)
+    "invariant" -> invariant(g!, p, args)
+    "chan_send" -> send_to_channel(g!, p, ret, args)
+    "chan_recv" -> receive_from_channel(g!, p, ret, args)
+    "lock_new" | "arc_new" -> new_cell(g!, p, name, ret, args)
+    "lock_set" -> set_lock(g!, p, ret, args)
+    "lock_run" -> run_with_lock(g!, p, ret, args)
+    "task_new" -> new_task_result(g!, p, ret)
+    "task_give" -> give_task_result(g!, p, ret, args)
+    "task_join" -> wait_for_task(g!, p, ret, args)
     "exit_cancel":
       let scope = expr(g!, p, args[0].value, ANY)?
       let id = expr_ty(g!, p, args[1].value, INT)?
       let state = g.cell!(scope.r, 16)
       let r = g.l!("call $rt_exit_cancel(l {state}, l {id.r})")
-      return V(t: BOOL, r: r)
-    "assume":
-      let pos = args[0].value.pos
-      if g.testing:
-        # A crash in it also leaves out the input. If it is false, the test itself just ends, and everything else crashes.
-        let own = g.fs[g.top].closed == "a test" and g.fs[g.top].back == ""
-        g.o!("call $rt_assume(l 1)")
-        let from = g.fs[g.top].cleanups.len()
-        let fits = expr_ty(g!, p, args[0].value, BOOL)?
-        let c = g.close!(from, fits)
-        g.o!("call $rt_assumed(l {c.r})")
-        let yes = g.label!()
-        let no = g.label!()
-        g.jnz!(c.r, yes, no)
-        g.place!(no)
-        if own:
-          g.cleanup!(0, 0)
-          g.o!("ret")
-        else:
-          let at = g.at!(p, pos)
-          g.o!("call $rt_left_out(l {at})")
-          g.o!("hlt")
-        g.place!(yes)
-        return unit()
-      return never_run(g!, p, args)
-    "invariant":
-      return never_run(g!, p, args) if not g.testing
-      # A proof takes each one as if it stood at the start of the loop, so it says nothing about where the others run.
-      let lead = g.leads > 0
-      g.leads = max(0, g.leads - 1)
-      let done = g.label!()
-      if lead and walk.takes_long(args[0].value):
-        let check = g.label!()
-        g.jnz!(g.op!("w", "call $rt_proven()"), done, check)
-        g.place!(check)
-      assertion(g!, p, args[0].value, args[0].value.pos, "invariant")?
-      g.jmp!(done)
-      g.place!(done)
-      return unit()
-    "pool_new" | "pool_told" | "pool_take" | "pool_wait" | "pool_enter" | "pool_leave" | "pool_tell" | "pool_run" | "pool_idle":
-      var given = []
-      for a in args:
-        let n = expr_ty(g!, p, a.value, INT)?
-        given.push!("l " + n.r)
-      let call = "call $rt_{name}({given.join(", ")})"
-      return V(t: ret, r: g.l!(call)) if ret != UNIT
-      g.o!(call)
-      return unit()
-    "test_printed":
-      let s = expr_ty(g!, p, args[0].value, STR)?
-      g.o!("call $rt_test_printed(l {s.r})")
-      return unit()
-    "pool_place":
-      let n = expr_ty(g!, p, args[0].value, INT)?
-      let s = g.slot!(24)
-      g.o!("call $rt_pool_place(l {s}, l {n.r})")
-      let v = g.val(STR, s, 0)
-      return g.temp!(v)
-    "chan_send":
-      let ch = expr(g!, p, args[0].value, ANY)?
-      let x = expr_ty(g!, p, args[1].value, ret)?
-      let v = consume(g!, x, args[1].value)?
-      g.take!(v)
-      let wait = expr_ty(g!, p, args[2].value, BOOL)?
-      let s = g.slot_for!(ret)
-      g.store!(ret, v.r, s)
-      # The channel may outlive any arena.
-      let old = g.l!("call $rt_arena_set(l 0)")
-      g.leave_arena!(ret, s)
-      g.o!("call $rt_arena_set(l {old})")
-      let r = g.l!("call $rt_chan_send(l {ch.r}, l {s}, l {wait.r})")
-      let sent = g.label!()
-      let kept = g.label!()
-      g.jnz!(r, kept, sent)
-      g.place!(kept)
-      g.drop_at!(ret, s)
-      g.jmp!(sent)
-      g.place!(sent)
-      return V(t: INT, r: r)
-    "lock_new" | "lock_set" | "arc_new":
-      let at = args.len() - 1
-      let x = expr_ty(g!, p, args[at].value, ret)?
-      let v = consume(g!, x, args[at].value)?
-      g.take!(v)
-      let s = g.slot_for!(ret)
-      g.store!(ret, v.r, s)
-      let old = g.l!("call $rt_arena_set(l 0)")
-      g.leave_arena!(ret, s)
-      g.o!("call $rt_arena_set(l {old})")
-      if name == "lock_set":
-        let ch = expr(g!, p, args[0].value, ANY)?
-        g.o!("call $rt_lock_set(l {ch.r}, l {s})")
-        return unit()
-      let t = g.ts.chan!(ret)
-      g.ts.check!(p, t, Pos())?
-      g.ts.finish!(p)
-      let c = g.slot!(8)
-      let drop = if g.ts.heap(ret) then g.helper!("drop", ret) else "0"
-      let make = if name == "arc_new" then "arc" else "lock"
-      g.o!("call $rt_{make}_new(l {c}, l {s}, l {g.ts.size(ret)}, l {drop})")
-      let made = g.val(t, c, 0)
-      return g.temp!(made)
-    # Calls the function `args[1]` with the value of the lock `args[0]`. It takes the value `inout` if it may change it.
-    "arc_same":
-      let a = expr(g!, p, args[0].value, ANY)?
-      let b = expr(g!, p, args[1].value, ANY)?
-      return V(t: BOOL, r: g.l!("call $rt_arc_same(l {a.r}, l {b.r})"))
-    "lock_run":
-      let ch = expr(g!, p, args[0].value, ANY)?
-      let f = expr(g!, p, args[1].value, ANY)?
-      let at = expr_ty(g!, p, args[2].value, STR)?
-      let held = g.slot!(64)
-      let of = g.ts.part(ch.t, 0)
-      let changes = g.ts.all[f.t].modes[0] == ast.INOUT
-      let place = g.l!("call $rt_lock_enter(l {held}, l {ch.r}, l {Int(changes)}, l {at.r})")
-      let code = g.l!("loadl " + f.r)
-      let env = g.cell!(f.r, 8)
-      let given = if changes then emit.Pass(t: ARENA, r: place) else emit.Pass(t: of, r: g.load!(of, place))
-      let r = g.emit_call!(code, env, [given], ret)
-      if ret == UNIT or ret == NEVER:
-        g.o!("call $rt_lock_leave(l {held}, l 0, l 0)")
-        return unit()
-      let s = g.slot_for!(ret)
-      g.store!(ret, r, s)
-      let drop = if g.ts.heap(ret) then g.helper!("drop", ret) else "0"
-      g.o!("call $rt_lock_leave(l {held}, l {s}, l {drop})")
-      let back = g.load!(ret, s)
-      let v = g.val(ret, back, 0)
-      return g.temp!(v)
-    # The result of a task, see `Task`
-    "task_new":
-      let t = g.ts.chan!(g.ts.struct_of!(p, 0, "Some", [ret]))
-      g.ts.check!(p, t, Pos())?
-      g.ts.finish!(p)
-      let c = g.slot!(8)
-      let drop = if g.ts.heap(ret) then g.helper!("drop", ret) else "0"
-      g.o!("call $rt_task_new(l {c}, l {g.ts.size(ret)}, l {drop})")
-      let made = g.val(t, c, 0)
-      return g.temp!(made)
-    "task_told":
-      let ch = expr(g!, p, args[0].value, ANY)?
-      g.o!("call $rt_task_told(l {ch.r})")
-      return unit()
-    "task_give":
-      let x = expr_ty(g!, p, args[1].value, ret)?
-      let v = consume(g!, x, args[1].value)?
-      g.take!(v)
-      let s = g.slot_for!(ret)
-      if ret != UNIT:
-        g.store!(ret, v.r, s)
-        let old = g.l!("call $rt_arena_set(l 0)")
-        g.leave_arena!(ret, s)
-        g.o!("call $rt_arena_set(l {old})")
-      let ch = expr(g!, p, args[0].value, ANY)?
-      g.o!("call $rt_task_give(l {ch.r}, l {s})")
-      return unit()
-    "task_join":
-      let ch = expr(g!, p, args[0].value, ANY)?
-      let at = expr_ty(g!, p, args[1].value, STR)?
-      let copy = if g.ts.heap(ret) then g.copier!(ret) else "0"
-      let s = g.slot_for!(ret)
-      g.o!("call $rt_task_join(l {ch.r}, l {s}, l {copy}, l {at.r})")
-      return unit() if ret == UNIT
-      let r = g.load!(ret, s)
-      let v = g.val(ret, r, 0)
-      return g.temp!(v)
-    "chan_recv":
-      let ch = expr(g!, p, args[0].value, ANY)?
-      let wait = expr_ty(g!, p, args[1].value, BOOL)?
-      let s = g.slot_for!(ret)
-      g.o!("call $rt_chan_recv(l {ch.r}, l {s}, l {wait.r})")
-      let r = g.load!(ret, s)
-      let v = g.val(ret, r, 0)
-      return g.temp!(v)
+      V(t: BOOL, r: r)
     "fs_system":
       let v = expr(g!, p, args[0].value, ANY)?
       g.uses_limit!("Fs")
       let native = g.version!(p, std_fn(p, "native_Fs_read").expect("the prelude has it"), true)
       let r = g.l!("call $rt_fs_system(l {v.r}, l $limit_Fs_read, l {native})")
-      return V(t: BOOL, r: r)
+      V(t: BOOL, r: r)
     # The bytes of a value for another program, and a value from such bytes
     "send":
       let v = expr(g!, p, args[0].value, ANY)?
-      return packed(g!, v)
-    # Runs the function `args[0]` for the value whose bytes are `args[1]` in a locked process. `types` are the result, and what `sandbox_main` needs.
-    "box_run":
-      let f = expr(g!, p, args[0].value, ANY)?
-      let bytes = expr_ty(g!, p, args[1].value, STR)?
-      let memory = expr_ty(g!, p, args[2].value, INT)?
-      let time = expr_ty(g!, p, args[3].value, DURATION)?
-      let out = changed(g!, p, args[4].value)?
-      var main = std_fn(p, "sandbox_main").expect("the prelude has it")
-      main.names = p.funs[main.fun].generics.map n => n.s
-      main.types = types[1..]
-      let sym = g.instance!(p, main)
-      let code = g.l!("loadl " + f.r)
-      return V(t: INT, r: g.l!("call $rt_box_run(l {code}, l {sym}, l {bytes.r}, l {memory.r}, l {time.r}, l {out.r})"))
-    # Calls that function in the locked process. It captures nothing.
-    "box_call":
-      # The editor looks at this with types that stand for all.
-      return V(t: ret, r: "0") if g.ts.kind(types[1]) != FN
-      let v = expr(g!, p, args[0].value, ANY)?
-      let code = g.l!("call $rt_box_code()")
-      let token = g.ts.part(types[1], 1)
-      let r = g.emit_call!(code, "0", [emit.Pass(t: v.t, r: v.r), emit.Pass(t: token, r: native_of(g!, p, token, Pos(), "")?)], ret)
-      let out = g.val(ret, r, 0)
-      return g.temp!(out)
-    "eval_run":
-      let v = expr_ty(g!, p, args[0].value, STR)?
-      let s = g.slot!(24)
-      g.o!("call $rt_eval_run(l {s}, l {v.r})")
-      let out = g.val(STR, s, 0)
-      return g.temp!(out)
+      packed(g!, v)
     "take":
       let from = expr_ty(g!, p, args[0].value, STR)?
       let room = expr_ty(g!, p, args[1].value, INT)?
       g.o!("call $rt_take_from(l {from.r}, l {room.r})")
       let s = g.slot_for!(ret)
       g.take_part!(ret, s)
-      let r = g.load!(ret, s)
-      let v = g.val(ret, r, 0)
-      return g.temp!(v)
-    # The same text in the same memory, which it does not own. A copy of it has memory of its own, as with any other text. Whoever calls this has to
-    # see to it that the memory stays for as long as this value is in use: the checker does not.
-    "view":
-      let v = expr_ty(g!, p, args[0].value, STR)?
-      let s = g.slot!(24)
-      let from = g.l!("loadl " + v.r)
-      let n = g.length!(v.r)
-      g.store_int!(from, s)
-      g.store_int!(n, g.add!(s, 8))
-      g.store_int!("0", g.add!(s, 16))
-      return V(t: STR, r: s)
-    "replace":
-      let x = expr_ty(g!, p, args[1].value, ret)?
-      let v = consume(g!, x, args[1].value)?
-      g.take!(v)
-      let l = changed(g!, p, args[0].value)?
-      # The place of the variable, once more for its arena: the argument above only has the address.
-      let root = place_root(g!, args[0].value)?
-      var old = g.load!(ret, l.r)
-      if g.ts.agg(ret):
-        let s = g.slot_for!(ret)
-        g.store!(ret, old, s)
-        old = s
-      g.store!(ret, v.r, l.r)
-      g.bring_home!(ret, old, root)
-      let out = g.val(ret, old, 0)
-      return g.temp!(out)
+      made_at(g!, ret, s)
+    "box_run" -> run_in_box(g!, p, types, args)
+    "box_call" -> call_in_box(g!, p, types, args)
+    "view" -> view_of_text(g!, p, args)
+    "replace" -> replaced(g!, p, ret, args)
     # These four are for sorting: they move the bytes of an item, and nobody counts who owns it.
     "move_item":
       let to = changed(g!, p, args[0].value)?
       let j = expr_ty(g!, p, args[1].value, INT)?
       let from = changed(g!, p, args[2].value)?
       let i = expr_ty(g!, p, args[3].value, INT)?
-      return move_item(g!, types[1], to.r, j.r, from.r, i.r)
+      move_item(g!, types[1], to.r, j.r, from.r, i.r)
     "shift_item":
       let l = changed(g!, p, args[0].value)?
       let j = expr_ty(g!, p, args[1].value, INT)?
       let i = expr_ty(g!, p, args[2].value, INT)?
-      return move_item(g!, types[1], l.r, j.r, l.r, i.r)
+      move_item(g!, types[1], l.r, j.r, l.r, i.r)
     # `n` items that are not there yet
     "room":
       let l = changed(g!, p, args[0].value)?
       let n = expr_ty(g!, p, args[1].value, INT)?
       g.o!("call $rt_list_new(l {l.r}, l {n.r}, l {str(g.ts.size(types[1]))})")
-      return unit()
+      unit()
     # The list keeps its memory, but has no items any more.
     "forget":
       let l = changed(g!, p, args[0].value)?
       g.store_int!("0", g.add!(l.r, 8))
-      return unit()
+      unit()
     "hash":
       let h = expr(g!, p, args[0].value, ANY)?
       let x = expr(g!, p, args[1].value, ANY)?
       let r = g.hash_part!(x.t, x.r, h.r)
-      return V(t: ret, r: r)
-    _ -> ()
+      V(t: ret, r: r)
+    _ -> call_runtime(g!, p, name, ret, args)
+
+# `__name(...)` as a plain call of `rt_name` in the runtime. Arguments with `!` are addresses.
+fn call_runtime(g: inout Gen, p: Prog, name: Str, ret: Int, args: [ast.Arg]) -> V | Error:
   var xs = []
   for a in args:
     if not walk.changed_arg(a.value).has_value():
@@ -7028,6 +6814,204 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
   let r = g.emit_call!("$rt_" + name, "", xs, ret)
   let v = g.val(ret, r, 0)
   g.temp!(v)
+
+# An argument whose memory belongs to whoever gets it, and not to this function any more
+fn given_away(g: inout Gen, p: Prog, arg: ast.Arg, t: Int) -> V | Error:
+  let x = expr_ty(g!, p, arg.value, t)?
+  let v = consume(g!, x, arg.value)?
+  g.take!(v)
+  v
+# The value that the runtime wrote to an address. This function has to free it.
+fn made_at(g: inout Gen, t: Int, addr: Str) -> V:
+  let r = g.load!(t, addr)
+  let v = g.val(t, r, 0)
+  g.temp!(v)
+# The function that the runtime calls to free a value, or 0 if there is nothing to free
+fn drop_of(g: inout Gen, t: Int) -> Str:
+  if g.ts.heap(t) then g.helper!("drop", t) else "0"
+
+fn assume(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
+  return never_run(g!, p, args) if not g.testing
+  # A crash in it also leaves out the input. If it is false, the test itself just ends, and everything else crashes.
+  let own = g.fs[g.top].closed == "a test" and g.fs[g.top].back == ""
+  g.o!("call $rt_assume(l 1)")
+  let from = g.fs[g.top].cleanups.len()
+  let fits = expr_ty(g!, p, args[0].value, BOOL)?
+  let c = g.close!(from, fits)
+  g.o!("call $rt_assumed(l {c.r})")
+  let yes = g.label!()
+  let no = g.label!()
+  g.jnz!(c.r, yes, no)
+  g.place!(no)
+  if own:
+    g.cleanup!(0, 0)
+    g.o!("ret")
+  else:
+    let at = g.at!(p, args[0].value.pos)
+    g.o!("call $rt_left_out(l {at})")
+    g.o!("hlt")
+  g.place!(yes)
+  unit()
+fn invariant(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
+  return never_run(g!, p, args) if not g.testing
+  # A proof takes each one as if it stood at the start of the loop, so it says nothing about where the others run.
+  let lead = g.leads > 0
+  g.leads = max(0, g.leads - 1)
+  let done = g.label!()
+  if lead and walk.takes_long(args[0].value):
+    let check = g.label!()
+    g.jnz!(g.op!("w", "call $rt_proven()"), done, check)
+    g.place!(check)
+  assertion(g!, p, args[0].value, args[0].value.pos, "invariant")?
+  g.jmp!(done)
+  g.place!(done)
+  unit()
+
+# ---- channels, locks and the results of tasks. What goes into them may outlive any arena.
+
+fn send_to_channel(g: inout Gen, p: Prog, item: Int, args: [ast.Arg]) -> V | Error:
+  let ch = expr(g!, p, args[0].value, ANY)?
+  let v = given_away(g!, p, args[1], item)?
+  let wait = expr_ty(g!, p, args[2].value, BOOL)?
+  let s = g.spill!(item, v.r)
+  g.leave_all_arenas!(item, s)
+  let r = g.l!("call $rt_chan_send(l {ch.r}, l {s}, l {wait.r})")
+  let sent = g.label!()
+  let kept = g.label!()
+  g.jnz!(r, kept, sent)
+  g.place!(kept)
+  g.drop_at!(item, s)
+  g.jmp!(sent)
+  g.place!(sent)
+  V(t: INT, r: r)
+fn receive_from_channel(g: inout Gen, p: Prog, item: Int, args: [ast.Arg]) -> V | Error:
+  let ch = expr(g!, p, args[0].value, ANY)?
+  let wait = expr_ty(g!, p, args[1].value, BOOL)?
+  let s = g.slot_for!(item)
+  g.o!("call $rt_chan_recv(l {ch.r}, l {s}, l {wait.r})")
+  made_at(g!, item, s)
+
+# What a `Mutex`, `RwLock` or `Arc` refers to, with its first value
+fn new_cell(g: inout Gen, p: Prog, name: Str, of: Int, args: [ast.Arg]) -> V | Error:
+  let v = given_away(g!, p, args[0], of)?
+  let s = g.spill!(of, v.r)
+  g.leave_all_arenas!(of, s)
+  let t = channel_type(g!, p, of)?
+  let c = g.slot!(8)
+  let drop = drop_of(g!, of)
+  g.o!("call $rt_{name}(l {c}, l {s}, l {g.ts.size(of)}, l {drop})")
+  made_at(g!, t, c)
+fn channel_type(g: inout Gen, p: Prog, item: Int) -> Int | Error:
+  let t = g.ts.chan!(item)
+  g.ts.check!(p, t, Pos())?
+  g.ts.finish!(p)
+  t
+fn set_lock(g: inout Gen, p: Prog, of: Int, args: [ast.Arg]) -> V | Error:
+  let v = given_away(g!, p, args[1], of)?
+  let s = g.spill!(of, v.r)
+  g.leave_all_arenas!(of, s)
+  let ch = expr(g!, p, args[0].value, ANY)?
+  g.o!("call $rt_lock_set(l {ch.r}, l {s})")
+  unit()
+# Calls the function `args[1]` with the value of the lock `args[0]`. It takes the value `inout` if it may change it.
+fn run_with_lock(g: inout Gen, p: Prog, ret: Int, args: [ast.Arg]) -> V | Error:
+  let ch = expr(g!, p, args[0].value, ANY)?
+  let f = expr(g!, p, args[1].value, ANY)?
+  let at = expr_ty(g!, p, args[2].value, STR)?
+  let held = g.slot!(64)
+  let of = g.ts.part(ch.t, 0)
+  let changes = g.ts.all[f.t].modes[0] == ast.INOUT
+  let place = g.l!("call $rt_lock_enter(l {held}, l {ch.r}, l {Int(changes)}, l {at.r})")
+  let code = g.l!("loadl " + f.r)
+  let env = g.cell!(f.r, 8)
+  let given = if changes then emit.Pass(t: ARENA, r: place) else emit.Pass(t: of, r: g.load!(of, place))
+  let r = g.emit_call!(code, env, [given], ret)
+  if ret == UNIT or ret == NEVER:
+    g.o!("call $rt_lock_leave(l {held}, l 0, l 0)")
+    return unit()
+  let s = g.spill!(ret, r)
+  let drop = drop_of(g!, ret)
+  g.o!("call $rt_lock_leave(l {held}, l {s}, l {drop})")
+  made_at(g!, ret, s)
+
+# The result of a task, see `Task`
+fn new_task_result(g: inout Gen, p: Prog, of: Int) -> V | Error:
+  let some = g.ts.struct_of!(p, 0, "Some", [of])
+  let t = channel_type(g!, p, some)?
+  let c = g.slot!(8)
+  let drop = drop_of(g!, of)
+  g.o!("call $rt_task_new(l {c}, l {g.ts.size(of)}, l {drop})")
+  made_at(g!, t, c)
+fn give_task_result(g: inout Gen, p: Prog, of: Int, args: [ast.Arg]) -> V | Error:
+  let v = given_away(g!, p, args[1], of)?
+  let s = g.spill!(of, v.r)
+  if of != UNIT:
+    g.leave_all_arenas!(of, s)
+  let ch = expr(g!, p, args[0].value, ANY)?
+  g.o!("call $rt_task_give(l {ch.r}, l {s})")
+  unit()
+fn wait_for_task(g: inout Gen, p: Prog, of: Int, args: [ast.Arg]) -> V | Error:
+  let ch = expr(g!, p, args[0].value, ANY)?
+  let at = expr_ty(g!, p, args[1].value, STR)?
+  let copy = if g.ts.heap(of) then g.copier!(of) else "0"
+  let s = g.slot_for!(of)
+  g.o!("call $rt_task_join(l {ch.r}, l {s}, l {copy}, l {at.r})")
+  if of == UNIT then unit() else made_at(g!, of, s)
+
+# ---- code in a locked process
+
+# Runs the function `args[0]` there, for the value whose bytes are `args[1]`. `types` are the result, and what `sandbox_main` needs.
+fn run_in_box(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg]) -> V | Error:
+  let f = expr(g!, p, args[0].value, ANY)?
+  let bytes = expr_ty(g!, p, args[1].value, STR)?
+  let memory = expr_ty(g!, p, args[2].value, INT)?
+  let time = expr_ty(g!, p, args[3].value, DURATION)?
+  let out = changed(g!, p, args[4].value)?
+  var main = std_fn(p, "sandbox_main").expect("the prelude has it")
+  main.names = p.funs[main.fun].generics.map n => n.s
+  main.types = types[1..]
+  let sym = g.instance!(p, main)
+  let code = g.l!("loadl " + f.r)
+  V(t: INT, r: g.l!("call $rt_box_run(l {code}, l {sym}, l {bytes.r}, l {memory.r}, l {time.r}, l {out.r})"))
+# Calls that function when it is there. It captures nothing.
+fn call_in_box(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg]) -> V | Error:
+  let ret = types[0]
+  # The editor looks at this with types that stand for all.
+  return V(t: ret, r: "0") if g.ts.kind(types[1]) != FN
+  let v = expr(g!, p, args[0].value, ANY)?
+  let code = g.l!("call $rt_box_code()")
+  let token = g.ts.part(types[1], 1)
+  let r = g.emit_call!(code, "0", [emit.Pass(t: v.t, r: v.r), emit.Pass(t: token, r: native_of(g!, p, token, Pos(), "")?)], ret)
+  let out = g.val(ret, r, 0)
+  g.temp!(out)
+
+# ---- memory
+
+# The same text in the same memory, which it does not own. A copy of it has memory of its own, as with any other text. Whoever calls this has to
+# see to it that the memory stays for as long as this value is in use: the checker does not.
+fn view_of_text(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
+  let v = expr_ty(g!, p, args[0].value, STR)?
+  let s = g.slot!(24)
+  let from = g.l!("loadl " + v.r)
+  let n = g.length!(v.r)
+  g.store_int!(from, s)
+  g.store_int!(n, g.add!(s, 8))
+  g.store_int!("0", g.add!(s, 16))
+  V(t: STR, r: s)
+# `replace(place!, value)`: the result is what was there before.
+fn replaced(g: inout Gen, p: Prog, t: Int, args: [ast.Arg]) -> V | Error:
+  let v = given_away(g!, p, args[1], t)?
+  let l = changed(g!, p, args[0].value)?
+  # The place of the variable, once more for its arena: the argument above only has the address.
+  let root = place_root(g!, args[0].value)?
+  var old = g.load!(t, l.r)
+  if g.ts.agg(t):
+    old = g.spill!(t, old)
+  g.store!(t, v.r, l.r)
+  g.bring_home!(t, old, root)
+  let out = g.val(t, old, 0)
+  g.temp!(out)
+
 # The bytes of a value as a text
 fn packed(g: inout Gen, v: V) -> V:
   let a = g.at_home!(v.t, v.r)
