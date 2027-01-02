@@ -5,6 +5,8 @@ breaks none.
 
 ## Unreleased
 
+* **Operators for your own types:** a struct with `fn +(self, b: Vec) -> Vec` can be added with `a + b` and `a += b`. The same goes for `-`, `*`, `/` and `-a`, and `2.0 * v` is `v * 2.0`.
+  They take no capabilities. See [docs/syntax.md](docs/syntax.md#operators-of-a-struct).
 * `water fmt` leaves a call alone whose function has a `then` or `else` without an `if`. Before, formatting such a mistake a second time changed it again.
 
 ## 0.7.1
