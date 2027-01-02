@@ -771,7 +771,9 @@ int64_t rt_str_cmp(Str *a, Str *b) {
 // ---- lists
 
 static void list_set(List *l, char *p, int64_t cap) { l->p = p; l->cap = cap * 2 + !current; }
-static void list_free(List *l) { if (!(l->cap & 1)) return; if (moving()) l->p = moved(l->p); else mem_free(l->p); }
+// This never sees where the list is, and most lists that end have nothing to free after a move. So that part goes into the code that calls `list_free`.
+static NOINLINE char *gone(char *p) { if (moving()) return moved(p); mem_free(p); return p; }
+static inline void list_free(List *l) { if (l->cap & 1) l->p = gone(l->p); }
 void rt_list_drop(List *l) { list_free(l); }
 void rt_list_new(List *l, int64_t n, int64_t size) { l->n = n; if (n) list_set(l, rt_alloc(n * size), n); else { l->p = 0; l->cap = 0; } }
 void rt_list_dup(List *o, List *l, int64_t size) { COPIED(l->n * size); List r; rt_list_new(&r, l->n, size); if (l->n) memcpy(r.p, l->p, l->n * size); *o = r; }
