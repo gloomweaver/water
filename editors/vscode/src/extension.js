@@ -110,6 +110,12 @@ async function indent(editor) {
   if (size) editor.options = { tabSize: size, indentSize: size, insertSpaces: true }
 }
 const indentAll = () => Promise.all(vscode.window.visibleTextEditors.map(indent))
+// After a change of project.water, here or by another program. First the server hears of it, from the client.
+let waiting
+const indentSoon = () => {
+  clearTimeout(waiting)
+  waiting = setTimeout(indentAll, 100)
+}
 
 // One start or stop at a time
 let last = Promise.resolve()
@@ -117,6 +123,8 @@ const restart = () => (last = last.then(stop).then(start).then(indentAll))
 
 exports.activate = async context => {
   output = vscode.window.createOutputChannel('Water', { log: true })
+  const project = vscode.workspace.createFileSystemWatcher('**/project.water')
+  const isProject = doc => doc.fileName.endsWith('/project.water')
   context.subscriptions.push(
     output,
     vscode.commands.registerCommand('water.restart', restart),
@@ -127,9 +135,13 @@ exports.activate = async context => {
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(restart),
     vscode.window.onDidChangeVisibleTextEditors(indentAll),
-    vscode.workspace.onDidSaveTextDocument(doc => {
-      if (doc.fileName.endsWith('project.water')) indentAll()
-    }),
+    project,
+    project.onDidCreate(indentSoon),
+    project.onDidChange(indentSoon),
+    project.onDidDelete(indentSoon),
+    // VS Code can have an old text of it for a while after it changed on disk, and the server takes that one.
+    vscode.workspace.onDidChangeTextDocument(e => isProject(e.document) && indentSoon()),
+    vscode.workspace.onDidCloseTextDocument(doc => isProject(doc) && indentSoon()),
     vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('water.path')) restart()
       else if (e.affectsConfiguration('water')) tell()

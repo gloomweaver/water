@@ -1,5 +1,6 @@
 // Runs inside VS Code. It asks the editor, not the server, so it sees what a person would see.
 const assert = require('node:assert')
+const fs = require('node:fs')
 const path = require('node:path')
 const vscode = require('vscode')
 const debug = require('./debug')
@@ -104,7 +105,11 @@ exports.run = async () => {
       await until('4 spaces', () => editor.options.tabSize === 4)
       await save('')
       await until('2 spaces', () => editor.options.tabSize === 2)
-      await vscode.workspace.fs.delete(settings)
+      // Another program changes the file, such as `git checkout`.
+      fs.writeFileSync(settings.fsPath, 'project:\n  name: "a"\nfmt:\n  indent: 3\n')
+      await until('3 spaces', () => editor.options.tabSize === 3)
+      fs.rmSync(settings.fsPath)
+      await until('the usual 2 spaces', () => editor.options.tabSize === 2)
     },
     async 'warnings, and a repair'() {
       const d = await code('W003')
