@@ -646,7 +646,7 @@ fn as_input(l: Loader, items: [ast.Item]) -> [ast.Item]:
                 args.push!(ast.Expr(pos: s.pos, kind: true))
               body.push!(ast.Stmt(pos: s.pos, kind: hidden_call(s.pos, "__keep", args)))
               slot += 1
-        out.push!(ast.Item(kind: ast.Fun(name: f.name, params: params, ret: f.ret, body: body)))
+        out.push!(ast.Item(kind: ast.Fun(name: f.name, params: params, ret: f.ret, body: body, wide: f.wide)))
         continue
     out.push!(it)
   out
@@ -1846,6 +1846,7 @@ fn loader(flags: [Str], limit: Duration) -> Loader:
   l.p.unproved = flags.contains("--no-proofs")
   l.p.strict = flags.contains("--require-proofs")
   l.p.internal = flags.contains("--internal")
+  l.p.wide = flags.contains("--wide")
   for x in flags:
     if x.starts_with(TIMEOUT):
       l.wait = (x[TIMEOUT.len()..].parse_int() ?? 0) * 1.s
@@ -2005,8 +2006,10 @@ fn loaded(l: inout Loader, entry: gen.Entry, release: Bool, info: Info, sys: cap
     l.needs = needs.list(l.p, g!)
   if not l.parts.is_empty():
     l.found = record.found(l.p, g!, l.parts, lines_of(l), record.before(l.project))
-  return first if first.sites.is_empty() and info is Info.No
-  # Compute the constants, then compile again with their values as data. Only then is there debug info.
+  let wide = l.p.wide and l.p.funs.any f => f.wide
+  return first if first.sites.is_empty() and info is Info.No and not wide
+  # Compute the constants, then compile again with their values as data. Only then is there debug info, and code for wide vectors, which the
+  # backend for constants does not know.
   var results = Map()
   if not first.sites.is_empty():
     results = run_sites(l, first)?
@@ -2016,6 +2019,7 @@ fn loaded(l: inout Loader, entry: gen.Entry, release: Bool, info: Info, sys: cap
   if info != Info.No:
     again.debug = emit.Debug(on: true, places: info is Info.Profile, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
   again.modules = l.modules
+  again.wide = wide
   gen.program(again!, l.p, entry)
 # How this program is built and from what, so that a debugger can ask the same compiler about it
 fn built_with(l: Loader, env: cap Env) -> Str:

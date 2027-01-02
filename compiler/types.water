@@ -165,6 +165,8 @@ struct Types:
   depth: Int = 0  # of `check`
   pending: [Int] = []  # types without a layout
   has_later: Bool = false
+  wide: Bool = false  # whether `Simd.Max` has 32 bytes in the function being compiled
+  maxed: Bool = false  # whether a type was `Simd.Max` since somebody looked
   # An editor goes on after errors in fields, and finds them here. Such a field has the type NEVER.
   loose: Bool = false
   # Whether there was an endless type, and whether an error said so
@@ -217,6 +219,14 @@ struct Types:
     self.make!(Info(kind: ARRAY, parts: [of], n: n))
   fn simd(self: inout Self, of: Int, mask: Bool) -> Int:
     self.make!(Info(kind: SIMD, parts: [of], flag: mask, size: 16))
+  # `Simd.Max<T>`. It is a type of its own with 16 bytes too, so that code that mixes it with `Simd<T, N>` is wrong on every processor.
+  fn simd_max(self: inout Self, of: Int, mask: Bool) -> Int:
+    self.maxed = true
+    let size = if self.wide then 32 else 16
+    self.make!(Info(kind: SIMD, n: size, parts: [of], flag: mask, size: size))
+  # A vector or mask with as many lanes as `t`
+  fn simd_like(self: inout Self, t: Int, mask: Bool) -> Int:
+    if self.all[t].n > 0 then self.simd_max!(self.part(t, 0), mask) else self.simd!(self.part(t, 0), mask)
   fn chan(self: inout Self, of: Int) -> Int:
     self.make!(Info(kind: CHAN, parts: [of], size: 8, heap: true))
   fn function(self: inout Self, modes: [Int], parts: [Int]) -> Int:
@@ -313,7 +323,7 @@ struct Types:
       DOUBLE -> "d"
       _ -> ["b", "h", "w", "l"][log2(self.size(self.part(t, 0)))]
   fn lanes(self, t: Int) -> Int:
-    16 / self.size(self.part(t, 0))
+    self.size(t) / self.size(self.part(t, 0))
   # The place of a field, or -1
   fn field(self, t: Int, name: Str) -> Int:
     let fs = self.all[t].fields
@@ -546,6 +556,7 @@ struct Types:
       SOA -> path_to("SoA", parts, prog.SYSTEM)
       CHAN -> path_to("Chan", parts, prog.SYSTEM)
       ARRAY -> path_to("Array", [parts[0], n], prog.SYSTEM)
+      SIMD if i.n > 0 -> path_to(if i.flag then "Mask.Max" else "Simd.Max", parts, prog.SYSTEM)
       SIMD -> path_to(if i.flag then "Mask" else "Simd", [parts[0], ast.Ty(kind: ast.Number(text: str(16 / self.size(i.parts[0]))))], prog.SYSTEM)
       UNION -> ast.Ty(kind: ast.Union(members: parts))
       FN:
@@ -623,6 +634,7 @@ struct Types:
       LIST -> "[" + ps[0] + "]"
       SOA -> "SoA" + args
       ARRAY -> "Array<" + ps[0] + ", " + str(i.n) + ">"
+      SIMD if i.n > 0 -> (if i.flag then "Mask.Max<" else "Simd.Max<") + ps[0] + (if key then ", {i.n}>" else ">")
       SIMD -> (if i.flag then "Mask<" else "Simd<") + ps[0] + ", " + str(16 / self.size(i.parts[0])) + ">"
       STRUCT -> if not key and i.module == 0 and i.id.ends_with("Limit") then "limited " + name[0..name.len() - 5] else name + args
       UNION:
@@ -654,6 +666,9 @@ struct Types:
     self.enter!(key, Info(kind: STRUCT, id: id, key: key, decl: -1, checked: true, known: true, size: 8, heap: true, ptr: true))
   fn has_param(self, t: Int) -> Bool:
     self.all[t].kind == STRUCT and self.all[t].decl < 0 or reader.any(self.all[t].parts) m => self.has_param(m)
+
+  fn has_max(self, t: Int) -> Bool:
+    self.all[t].kind == SIMD and self.all[t].n > 0 or reader.any(self.all[t].parts) m => self.has_max(m)
 
   # ---- types that come from a later use
 
@@ -909,7 +924,11 @@ struct Types:
         return self.fixed!(p, t, n.text, env) if n is ast.Number
       let sample = if t.name == "Array" then "write `Array<Type, 16>`, with a number" else "write `" + t.name + "<Type, 16>`, with a number"
       return reader.fail("E111", t.pos, sample)
+    return reader.fail("E111", t.pos, "write `{t.name}<U8>`, without a number") if ast.is_max(t.name) and t.args.len() != 1
     let args = self.resolve_all!(p, t.args, env)?
+    if ast.is_max(t.name):
+      self.lanes_of(t, args[0])?
+      return self.simd_max!(args[0], t.name == "Mask.Max")
     if args.is_empty():
       let v = env.tvar(t.name)
       return v if v >= 0
@@ -936,7 +955,12 @@ struct Types:
       return reader.fail("E111", t.pos, "`" + f.name + "` takes " + str(want) + " type argument(s)")
     return self.struct_of!(p, f.module, f.name, args) if f.decl.kind is prog.Kind.Struct
     let a = p.aliases[f.decl.at]
-    self.resolve!(p, a.ty, Env(module: f.module, names: plain(a.generics), types: args))
+    let maxed = replace(self.maxed!, false)
+    let made = self.resolve!(p, a.ty, Env(module: f.module, names: plain(a.generics), types: args))?
+    # A function that gets one has to say so itself: that is how the compiler knows which functions need two versions.
+    if replace(self.maxed!, maxed):
+      return reader.fail("E105", t.pos, "`{f.name}` stands for a `Simd.Max`, which needs its own name here")
+    made
 
   # `Array<T, n>`, `Simd<T, n>` or `Mask<T, n>`
   fn fixed(self: inout Self, p: Prog, t: ast.Path, n: Str, env: Env) -> Int | Error:
@@ -946,12 +970,16 @@ struct Types:
         return reader.fail("E111", t.pos, "an array holds between 1 and " + str(MAX_ARRAY) + " values")
       return self.array!(self.resolve!(p, t.args[0], env)?, k)
     let e = self.resolve!(p, t.args[0], env)?
-    if not self.is_int(e) and e != SINGLE and e != DOUBLE:
-      return reader.fail("E111", t.pos, "`" + t.name + "` holds integers or floats, not `" + self.show(e) + "`")
+    self.lanes_of(t, e)?
     let v = self.simd!(e, t.name == "Mask")
     if n != str(self.lanes(v)):
       return reader.fail("E111", t.pos, "a vector has 128 bits, so `" + t.name + "` of `" + self.show(e) + "` has " + str(self.lanes(v)) + " values")
     v
+
+  fn lanes_of(self, t: ast.Path, e: Int) -> () | Error:
+    if not self.is_int(e) and e != SINGLE and e != DOUBLE:
+      return reader.fail("E111", t.pos, "`" + t.name + "` holds integers or floats, not `" + self.show(e) + "`")
+    ()
 
   # The errors of `recv` and `try_recv` could not be told from values of the same types.
   fn chan_of(self: inout Self, t: Int, pos: Pos) -> Int | Error:
@@ -1002,11 +1030,14 @@ struct Types:
         let d = self.all[t].decl
         let depth = self.depth
         for f in p.structs[d].fields:
+          let maxed = replace(self.maxed!, false)
           let x = self.ty_in!(p, f.ty, env, f.name.pos) else(e):
             return e if not self.loose
             self.depth = depth
             self.errors.push!(e)
             continue
+          if replace(self.maxed!, maxed):
+            return reader.fail("E105", f.name.pos, "a struct cannot hold a `Simd.Max`, whose size is only known inside of a function")
           if self.all[t].wraps and (x == NEVER or self.scoped(x)):
             return reader.fail("E105", f.name.pos, "`new` needs a type of values, not `" + self.show(x) + "`")
           # The library's `Cleanup` has the scope that it belongs to.

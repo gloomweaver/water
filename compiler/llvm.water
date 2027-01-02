@@ -227,7 +227,8 @@ struct Llvm:
     # C code calls what is exported. It has no debug info, so the places of what goes into it would be lost.
     # What moves values out of an arena only runs while one is open. Inside of a function such as `replace`, it would keep that from going into its callers.
     let inline = if self.debug.fast and fun.export then " noinline" else if fun.name.starts_with("$h_leave") then " noinline cold" else if copy > 0 or (shown == "" or self.debug.fast) and is_step(fun) then " alwaysinline" else ""
-    self.out += "define {linkage}{gives} {self.global(copy_name(fun.name, copy))}({params}) #0{inline}{shown} {{\n"
+    let wide = if fun.name.ends_with("_wide") and not fun.export then " \"target-features\"=\"+avx2\"" else ""
+    self.out += "define {linkage}{gives} {self.global(copy_name(fun.name, copy))}({params}) #0{wide}{inline}{shown} {{\n"
     self.temps = 0
     first = self.debug.places(fun) + first
     for b in fun.blocks:
@@ -371,7 +372,8 @@ struct Llvm:
       "storel":
         let k = if i.args[0].starts_with("%") then self.kind(i.args[0]) else if i.args[0].starts_with("$") then "p" else "l"
         self.store!(i, k)
-      "stores" | "stored" | "storev" | "storew" -> self.store!(i, last)
+      "storev" -> self.store!(i, self.kind(i.args[0]))
+      "stores" | "stored" | "storew" -> self.store!(i, last)
       "storeb" | "storeh":
         let v = self.typed!(i.args[0], "w")
         let small = if last == "b" then "i8" else "i16"
@@ -463,34 +465,44 @@ struct Llvm:
     else:
       self.line!("{i.to} = " + code)
 
-  # ---- vectors, which are `<16 x i8>` between operations
+  # ---- vectors, which are `<16 x i8>` or `<32 x i8>` between operations
 
   fn lanes(self: inout Self, a: Str, t: Str) -> Str:
-    if t == "<16 x i8>" then a else self.temp!("bitcast <16 x i8> {a} to {t}")
+    if t.ends_with(" x i8>") then a else self.temp!("bitcast {name(self.kind(a))} {a} to {t}")
   fn give_lanes(self: inout Self, to: Str, r: Str, t: Str):
-    self.line!("{to} = bitcast {t} {r} to <16 x i8>")
+    self.line!("{to} = bitcast {t} {r} to {name(self.kind(to))}")
   fn vector(self: inout Self, i: Ins):
     let k = i.op[i.op.len() - 1..]
     let what = i.op[0..i.op.find(".") ?? i.op.len()]
     let float = is_float(k)
+    let wide = i.class == "y" or i.args[0].starts_with("%") and self.kind(i.args[0]) == "y"
+    let whole = name(if wide then "y" else "v")
+    let bytes = if wide then 32 else 16
     match what:
       "vand" | "vor" | "vxor":
-        self.line!("{i.to} = {what[1..]} <16 x i8> {i.args[0]}, {i.args[1]}")
+        self.line!("{i.to} = {what[1..]} {whole} {i.args[0]}, {i.args[1]}")
         return ()
       "vnot":
-        self.line!("{i.to} = xor <16 x i8> {i.args[0]}, splat (i8 -1)")
+        self.line!("{i.to} = xor {whole} {i.args[0]}, splat (i8 -1)")
+        return ()
+      "vrep":
+        self.line!("{i.to} = shufflevector <16 x i8> {i.args[0]}, <16 x i8> poison, <32 x i32> {TWICE}")
+        return ()
+      "vat" if wide:
+        let low = self.temp!("and <32 x i8> {i.args[1]}, splat (i8 15)")
+        self.line!("{i.to} = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> {i.args[0]}, <32 x i8> {low})")
         return ()
       "vat":
         self.line!("{i.to} = call <16 x i8> @rt_table(<16 x i8> {i.args[0]}, <16 x i8> {i.args[1]})")
         return ()
       "vany":
-        let all = self.temp!("bitcast <16 x i8> {i.args[0]} to i128")
-        let r = self.temp!("icmp ne i128 {all}, 0")
+        let all = self.temp!("bitcast {whole} {i.args[0]} to i{bytes * 8}")
+        let r = self.temp!("icmp ne i{bytes * 8} {all}, 0")
         self.line!("{i.to} = zext i1 {r} to i32")
         return ()
       _ -> ()
     let one = lane(k)
-    let n = count(k)
+    let n = bytes / 16 * count(k)
     let t = "<{n} x {one}>"
     if what == "splat":
       let small = k == "b" or k == "h"
@@ -504,17 +516,17 @@ struct Llvm:
     if what == "vbits":
       let m = self.temp!("icmp slt {t} {a}, zeroinitializer")
       let bits = self.temp!("bitcast <{n} x i1> {m} to i{n}")
-      self.line!("{i.to} = zext i{n} {bits} to i32")
+      self.line!(if n == 32 then "{i.to} = add i32 {bits}, 0" else "{i.to} = zext i{n} {bits} to i32")
       return ()
     if what == "vsum":
-      # Lanes of twice the size are enough: 16 times 255 fit into 16 bits, and there are instructions for that.
+      # Lanes of twice the size are enough: 32 times 255 fit into 16 bits, and there are instructions for that.
       let to = match k:
         "b" -> "i16"
         "h" -> "i32"
         _ -> "i64"
-      let wide = "<{n} x {to}>"
-      let all = if k == "l" then a else self.temp!("zext {t} {a} to {wide}")
-      let sum = "call {to} @llvm.vector.reduce.add.v{n}{to}({wide} {all})"
+      let larger = "<{n} x {to}>"
+      let all = if k == "l" then a else self.temp!("zext {t} {a} to {larger}")
+      let sum = "call {to} @llvm.vector.reduce.add.v{n}{to}({larger} {all})"
       if to == "i64":
         self.line!("{i.to} = {sum}")
       else:
@@ -522,14 +534,14 @@ struct Llvm:
         self.line!("{i.to} = zext {to} {short} to i64")
       return ()
     if what == "vshr" or what == "vsar":
-      let by = self.temp!("and i32 {self.val!(i.args[1], "w")}, {128 / n - 1}")
-      let wide = self.temp!((if k == "l" then "zext i32 {by} to i64" else if k == "w" then "add i32 {by}, 0" else "trunc i32 {by} to {one}"))
-      let first = self.temp!("insertelement {t} poison, {one} {wide}, i64 0")
+      let by = self.temp!("and i32 {self.val!(i.args[1], "w")}, {8 * bytes / n - 1}")
+      let fits = self.temp!((if k == "l" then "zext i32 {by} to i64" else if k == "w" then "add i32 {by}, 0" else "trunc i32 {by} to {one}"))
+      let first = self.temp!("insertelement {t} poison, {one} {fits}, i64 0")
       let all = self.temp!("shufflevector {t} {first}, {t} poison, <{n} x i32> zeroinitializer")
       self.give_lanes!(i.to, self.temp!((if what == "vshr" then "lshr" else "ashr") + " {t} {a}, {all}"), t)
       return ()
     if i.args.len() == 1:
-      self.give_lanes!(i.to, self.temp!("call {t} @llvm.{function(what[1..])}.v{n}f{128 / n}({t} {a})"), t)
+      self.give_lanes!(i.to, self.temp!("call {t} @llvm.{function(what[1..])}.v{n}f{8 * bytes / n}({t} {a})"), t)
       return ()
     let b = self.lanes!(i.args[1], t)
     let op = match what:
@@ -545,8 +557,8 @@ struct Llvm:
         "s" -> "i32"
         "d" -> "i64"
         _ -> one
-      let wide = "<{n} x {bits}>"
-      self.give_lanes!(i.to, self.temp!("sext <{n} x i1> {r} to {wide}"), wide)
+      let set = "<{n} x {bits}>"
+      self.give_lanes!(i.to, self.temp!("sext <{n} x i1> {r} to {set}"), set)
     else:
       self.give_lanes!(i.to, r, t)
 
@@ -572,6 +584,7 @@ fn name(c: Str) -> Str:
     "s" -> "float"
     "d" -> "double"
     "v" -> "<16 x i8>"
+    "y" -> "<32 x i8>"
     "p" -> "ptr"
     _ -> "void"
 fn lane(k: Str) -> Str:
@@ -742,7 +755,9 @@ fn is_step(fun: Fun) -> Bool:
           return false if seen.contains(a)
   vectors
 
+# The lanes of 16 bytes, twice
+const TWICE = "<i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>"
 # The number of the metadata that says what a length can be. Debug information counts from 0 and never gets here.
 const LENGTHS = 1000000000
-const FLOATS = "declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\ndeclare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.sqrt.v2f64(<2 x double>)\ndeclare float @llvm.floor.f32(float)\ndeclare double @llvm.floor.f64(double)\ndeclare <4 x float> @llvm.floor.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.floor.v2f64(<2 x double>)\ndeclare float @llvm.ceil.f32(float)\ndeclare double @llvm.ceil.f64(double)\ndeclare <4 x float> @llvm.ceil.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.ceil.v2f64(<2 x double>)\ndeclare float @llvm.trunc.f32(float)\ndeclare double @llvm.trunc.f64(double)\ndeclare <4 x float> @llvm.trunc.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.trunc.v2f64(<2 x double>)\ndeclare float @llvm.fabs.f32(float)\ndeclare double @llvm.fabs.f64(double)\ndeclare <4 x float> @llvm.fabs.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.fabs.v2f64(<2 x double>)\n"
-const ENDING = "declare <16 x i8> @rt_table(<16 x i8>, <16 x i8>)\n!1000000000 = !{{i64 0, i64 140737488355328}}\ndeclare i16 @llvm.vector.reduce.add.v16i16(<16 x i16>)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)\ndeclare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)\ndeclare void @llvm.trap()\n" + FLOATS + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\ndeclare void @llvm.lifetime.start.p0(i64, ptr)\ndeclare void @llvm.lifetime.end.p0(i64, ptr)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.usub.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64, i64)\ndeclare i64 @llvm.ctlz.i64(i64, i1)\ndeclare i64 @llvm.ctpop.i64(i64)\ndeclare i64 @llvm.fptosi.sat.i64.f32(float)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare i64 @llvm.fptoui.sat.i64.f32(float)\ndeclare i64 @llvm.fptoui.sat.i64.f64(double)\n"
+const FLOATS = "declare <8 x float> @llvm.sqrt.v8f32(<8 x float>)\ndeclare <4 x double> @llvm.sqrt.v4f64(<4 x double>)\ndeclare <8 x float> @llvm.floor.v8f32(<8 x float>)\ndeclare <4 x double> @llvm.floor.v4f64(<4 x double>)\ndeclare <8 x float> @llvm.ceil.v8f32(<8 x float>)\ndeclare <4 x double> @llvm.ceil.v4f64(<4 x double>)\ndeclare <8 x float> @llvm.trunc.v8f32(<8 x float>)\ndeclare <4 x double> @llvm.trunc.v4f64(<4 x double>)\ndeclare <8 x float> @llvm.fabs.v8f32(<8 x float>)\ndeclare <4 x double> @llvm.fabs.v4f64(<4 x double>)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\ndeclare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.sqrt.v2f64(<2 x double>)\ndeclare float @llvm.floor.f32(float)\ndeclare double @llvm.floor.f64(double)\ndeclare <4 x float> @llvm.floor.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.floor.v2f64(<2 x double>)\ndeclare float @llvm.ceil.f32(float)\ndeclare double @llvm.ceil.f64(double)\ndeclare <4 x float> @llvm.ceil.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.ceil.v2f64(<2 x double>)\ndeclare float @llvm.trunc.f32(float)\ndeclare double @llvm.trunc.f64(double)\ndeclare <4 x float> @llvm.trunc.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.trunc.v2f64(<2 x double>)\ndeclare float @llvm.fabs.f32(float)\ndeclare double @llvm.fabs.f64(double)\ndeclare <4 x float> @llvm.fabs.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.fabs.v2f64(<2 x double>)\n"
+const ENDING = "declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>)\ndeclare i16 @llvm.vector.reduce.add.v32i16(<32 x i16>)\ndeclare i32 @llvm.vector.reduce.add.v16i32(<16 x i32>)\ndeclare i64 @llvm.vector.reduce.add.v8i64(<8 x i64>)\ndeclare <16 x i8> @rt_table(<16 x i8>, <16 x i8>)\n!1000000000 = !{{i64 0, i64 140737488355328}}\ndeclare i16 @llvm.vector.reduce.add.v16i16(<16 x i16>)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)\ndeclare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)\ndeclare void @llvm.trap()\n" + FLOATS + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\ndeclare void @llvm.lifetime.start.p0(i64, ptr)\ndeclare void @llvm.lifetime.end.p0(i64, ptr)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.usub.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64, i64)\ndeclare i64 @llvm.ctlz.i64(i64, i1)\ndeclare i64 @llvm.ctpop.i64(i64)\ndeclare i64 @llvm.fptosi.sat.i64.f32(float)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare i64 @llvm.fptoui.sat.i64.f32(float)\ndeclare i64 @llvm.fptoui.sat.i64.f64(double)\n"
