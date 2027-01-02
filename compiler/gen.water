@@ -6230,83 +6230,103 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
   let t = l.t
   let i = g.ts.all[t]
   if m == "copy" and t != AST and not g.ts.holds(t) and not g.ts.scoped(t):
-    marked(m, false, amp, pos)?
-    takes(0, args, m, pos)?
-    let v = g.read!(l)
-    let old = arena_on(g!, mem)
-    var c = g.copy!(v)
-    arena_off(g!, old)
-    if g.ts.agg(t) and not g.ts.heap(t):
-      c.r = g.slot_for!(t)
-      g.store!(t, v.r, c.r)
-    c.arena = mem.arena
-    return g.temp!(c)
-  if t == PTR and m == "add" and args.len() == 1:
-    marked(m, false, amp, pos)?
-    let a = g.load!(t, l.addr)
-    let n = expr_ty(g!, p, args[0].value, INT)?
-    let r = g.l!("add {a}, {n.r}")
-    return V(t: PTR, r: r)
-  if t == PTR and m == "is_null" and args.is_empty():
-    marked(m, false, amp, pos)?
-    let a = g.load!(t, l.addr)
-    let r = g.flag!("ceql {a}, 0")
-    return V(t: BOOL, r: r)
+    reads(m, 0, args, amp, pos)?
+    return copied(g!, l, mem)
   if t == AST:
     marked(m, false, amp, pos)?
     let a = g.load!(t, l.addr)
     return ast_method(g!, p, a, m, args, pos)
-  if i.kind == INTEGER and i.n == 64 and t != DURATION:
-    let op = match m:
-      "count_ones" -> "popcnt "
-      "trailing_zeros" -> "ctz "
-      "leading_zeros" -> "clz "
-      _ -> ""
-    if op != "":
-      marked(m, false, amp, pos)?
-      takes(0, args, m, pos)?
-      let r = g.l!(op + g.read!(l).r)
-      return V(t: INT, r: r)
-  if g.float(t) and rounds(m):
+  return pointer_method(g!, p, l, m, args, amp, pos) if t == PTR
+  return number_method(g!, l, m, args, amp, pos) if i.kind == INTEGER or g.float(t)
+  return vector_method(g!, p, l, m, args, amp, pos) if i.kind == SIMD
+  return array_method(g!, l, m, args, amp, mem, pos) if i.kind == ARRAY
+  return list_method(g!, p, l, b, m, args, amp, mem, pos) if t == STR or i.kind == LIST or i.kind == SOA
+  NO_METHOD
+# For a method that changes nothing and takes `n` arguments
+fn reads(m: Str, n: Int, args: [ast.Arg], amp: Bool, pos: Pos) -> () | Error:
+  marked(m, false, amp, pos)?
+  takes(n, args, m, pos)
+
+# `x.copy()`, in the arena of `mem`
+fn copied(g: inout Gen, l: Loc, mem: Local) -> V:
+  let t = l.t
+  let v = g.read!(l)
+  let old = arena_on(g!, mem)
+  var c = g.copy!(v)
+  arena_off(g!, old)
+  if g.ts.agg(t) and not g.ts.heap(t):
+    c.r = g.slot_for!(t)
+    g.store!(t, v.r, c.r)
+  c.arena = mem.arena
+  g.temp!(c)
+
+fn pointer_method(g: inout Gen, p: Prog, l: Loc, m: Str, args: [ast.Arg], amp: Bool, pos: Pos) -> V | Error:
+  if m == "add" and args.len() == 1:
     marked(m, false, amp, pos)?
-    takes(0, args, m, pos)?
+    let a = g.load!(PTR, l.addr)
+    let n = expr_ty(g!, p, args[0].value, INT)?
+    let r = g.l!("add {a}, {n.r}")
+    return V(t: PTR, r: r)
+  if m == "is_null" and args.is_empty():
+    marked(m, false, amp, pos)?
+    let a = g.load!(PTR, l.addr)
+    let r = g.flag!("ceql {a}, 0")
+    return V(t: BOOL, r: r)
+  NO_METHOD
+
+fn number_method(g: inout Gen, l: Loc, m: Str, args: [ast.Arg], amp: Bool, pos: Pos) -> V | Error:
+  if g.float(l.t):
+    return NO_METHOD if not rounds(m)
+    reads(m, 0, args, amp, pos)?
     let v = g.read!(l)
-    let r = g.op!(emit.class_of(t), m + " " + v.r)
-    return V(t: t, r: r)
-  if i.kind == SIMD:
-    marked(m, false, amp, pos)?
-    if i.flag and m == "first":
-      takes(0, args, m, pos)?
-      # The std has the answer for a list of bits.
-      let v = g.read!(l)
-      let bits = simd_method(g!, p, v, "bits", [], pos)?
-      let ret = g.union!(p, [INT, NONE])
-      let sym = g.instance!(p, std_fn(p, "first_bit").expect("first_bit"))
-      let r = g.emit_call!(sym, "", [emit.Pass(t: INT, r: bits.r)], ret)
-      return g.val(ret, r, 0)
+    let r = g.op!(emit.class_of(l.t), m + " " + v.r)
+    return V(t: l.t, r: r)
+  return NO_METHOD if g.ts.all[l.t].n != 64 or l.t == DURATION
+  let op = match m:
+    "count_ones" -> "popcnt "
+    "trailing_zeros" -> "ctz "
+    "leading_zeros" -> "clz "
+    _:
+      return NO_METHOD
+  reads(m, 0, args, amp, pos)?
+  let r = g.l!(op + g.read!(l).r)
+  V(t: INT, r: r)
+
+fn vector_method(g: inout Gen, p: Prog, l: Loc, m: Str, args: [ast.Arg], amp: Bool, pos: Pos) -> V | Error:
+  marked(m, false, amp, pos)?
+  if g.ts.all[l.t].flag and m == "first":
+    takes(0, args, m, pos)?
+    # The std has the answer for a list of bits.
     let v = g.read!(l)
-    let r = simd_method(g!, p, v, m, args, pos)?
-    return no_function(g, t, m, pos) if r.t < 0
-    return r
-  if i.kind == ARRAY and m == "len":
-    marked(m, false, amp, pos)?
-    takes(0, args, m, pos)?
-    return V(t: INT, r: str(i.n))
-  if i.kind == ARRAY and m == "list":
-    marked(m, false, amp, pos)?
-    takes(0, args, m, pos)?
-    let from = g.view!(l.addr, i.n)
-    let lt = g.ts.list!(i.parts[0])
-    let s = g.slot!(24)
-    let old = arena_on(g!, mem)
-    g.copy_part!(lt, s, from)
-    arena_off(g!, old)
-    let v = g.val(lt, s, mem.arena)
-    return g.temp!(v)
-  return NO_METHOD if t != STR and i.kind != LIST and i.kind != SOA
+    let bits = simd_method(g!, p, v, "bits", [], pos)?
+    let ret = g.union!(p, [INT, NONE])
+    let sym = g.instance!(p, std_fn(p, "first_bit").expect("first_bit"))
+    let r = g.emit_call!(sym, "", [emit.Pass(t: INT, r: bits.r)], ret)
+    return g.val(ret, r, 0)
+  let v = g.read!(l)
+  let r = simd_method(g!, p, v, m, args, pos)?
+  if r.t < 0 then no_function(g, l.t, m, pos) else r
+
+fn array_method(g: inout Gen, l: Loc, m: Str, args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
+  let i = g.ts.all[l.t]
+  return NO_METHOD if m != "len" and m != "list"
+  reads(m, 0, args, amp, pos)?
+  return V(t: INT, r: str(i.n)) if m == "len"
+  let from = g.view!(l.addr, i.n)
+  let lt = g.ts.list!(i.parts[0])
+  let s = g.slot!(24)
+  let old = arena_on(g!, mem)
+  g.copy_part!(lt, s, from)
+  arena_off(g!, old)
+  let v = g.val(lt, s, mem.arena)
+  g.temp!(v)
+
+# For texts, lists and SoAs
+fn list_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
+  let t = l.t
+  let i = g.ts.all[t]
   if m == "len":
-    marked(m, false, amp, pos)?
-    takes(0, args, m, pos)?
+    reads(m, 0, args, amp, pos)?
     let r = g.length!(l.addr)
     g.small.set!(r, true)
     return V(t: INT, r: r)
