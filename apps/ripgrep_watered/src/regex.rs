@@ -352,74 +352,69 @@ impl Regex {
         if let Some(p) = &self.pcre {
             return self.ask(w, p, text, at, at, 1);
         }
-        let g = self.span(w, text.rest(at), 0);
-        if g.is_empty() {
-            g
-        } else {
-            vec![g[0] + at, g[1] + at]
+        match self.span(w, text.rest(at), 0) {
+            Some(m) => vec![m.from + at, m.to + at],
+            None => vec![],
         }
     }
 
     // Where the first match from `from` on and its groups start and end. Empty if there is none.
     pub fn groups(&self, w: &mut Work, text: &[u8], from: Int) -> Vec<Int> {
-        self.found(w, text, from, self.names.n())
+        if let Some(p) = &self.pcre {
+            return self.ask(w, p, text, w.base, from, self.names.n());
+        }
+        let Some(m) = self.span(w, text, from) else {
+            return vec![];
+        };
+        // The automata only know where the match is. Its groups need the slow way.
+        if self.names.n() == 1 {
+            vec![m.from, m.to]
+        } else {
+            w.matcher.find(&self.nfa, text, m.from, m.to, true)
+        }
     }
     // Only where it starts and ends
-    pub fn span(&self, w: &mut Work, text: &[u8], from: Int) -> Vec<Int> {
-        self.found(w, text, from, 1)
-    }
-    // The first `n` groups, of which the first one is the match itself
-    fn found(&self, w: &mut Work, text: &[u8], from: Int, n: Int) -> Vec<Int> {
+    pub fn span(&self, w: &mut Work, text: &[u8], from: Int) -> Option<Span> {
         if let Some(p) = &self.pcre {
-            let base = w.base;
-            let mut g = self.ask(w, p, text, base, from, self.names.n());
-            g.truncate(u(n * 2));
-            return g;
-        }
-        if self.exact {
-            let i = self.needle[0].find(text, from);
-            return if i < 0 {
-                vec![]
-            } else {
-                vec![i, i + self.needle[0].bytes.n()]
-            };
+            return span_of(&self.ask(w, p, text, w.base, from, self.names.n()));
         }
         let mut at = from;
-        while self.whole {
+        while self.exact || self.whole {
             let i = self.needle[0].find(text, at);
             if i < 0 {
-                return vec![];
+                return None;
             }
-            let c = self.alone(text, i);
+            let c = if self.exact { YES } else { self.alone(text, i) };
             if c == YES {
-                return vec![i, i + self.needle[0].bytes.n()];
+                return Some(Span {
+                    from: i,
+                    to: i + self.needle[0].bytes.n(),
+                });
             }
             if c == MAYBE {
                 break;
             }
             at = i + 1;
         }
-        // One automaton finds the end, and the other one goes back from there. Only the groups inside need the slow way.
+        // One automaton finds the end, and the other one goes back from there.
         let end = w.dfa.find(&self.nfa, text, from, false, false);
         if end == engine::NONE {
-            return vec![];
+            return None;
         }
         let start = if end >= 0 {
             self.start(w, text, end, from)
         } else {
             engine::UNSURE
         };
-        if n == 1 && start >= 0 {
-            return vec![start, end];
+        if start >= 0 {
+            return Some(Span {
+                from: start,
+                to: end,
+            });
         }
-        let mut g = if start >= 0 {
-            w.matcher.find(&self.nfa, text, start, end, true)
-        } else {
-            w.matcher.find(&self.nfa, text, from, text.n(), false)
-        };
-        g.truncate(u(n * 2));
-        g
+        span_of(&w.matcher.find(&self.nfa, text, from, text.n(), false))
     }
+
     // Where the match that ends at `end` starts, but not before `least`. UNSURE if only the matcher can tell.
     fn start(&self, w: &mut Work, text: &[u8], end: Int, least: Int) -> Int {
         let Some((back, behind)) = &mut w.behind else {
@@ -438,6 +433,17 @@ impl Regex {
         }
         behind.find_back(back, text, end, least)
     }
+}
+
+// The match itself among its groups
+pub fn span_of(g: &[Int]) -> Option<Span> {
+    if g.is_empty() {
+        return None;
+    }
+    Some(Span {
+        from: g[0],
+        to: g[1],
+    })
 }
 
 // The line with position `i`, which starts at `least` or later

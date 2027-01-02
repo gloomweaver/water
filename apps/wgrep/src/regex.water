@@ -199,40 +199,38 @@ struct Regex:
   fn after(self, w: inout Work, text: Str, at: Int, c: cap pcre.Pcre) -> [Int]:
     let p = self.pcre
     return self.ask(w!, p, text, at, at, 1) if p is pcre.Pattern
-    let g = self.span(w!, text[at..], 0)
-    if g.is_empty() then g else [g[0] + at, g[1] + at]
+    let m = self.span(w!, text[at..], 0)
+    if m is Span then [m.from + at, m.to + at] else []
 
   # Where the first match from `from` on and its groups start and end. Empty if there is none.
   fn groups(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
-    self.found(w!, text, from, self.names.len())
+    let p = self.pcre
+    return self.ask(w!, p, text, w.base, from, self.names.len()) if p is pcre.Pattern
+    let m = self.span(w!, text, from) else:
+      return []
+    # The automata only know where the match is. Its groups need the slow way.
+    if self.names.len() == 1 then [m.from, m.to] else w.matcher.find!(self.nfa, text, m.from, m.to, true)
   # Only where it starts and ends
-  fn span(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
-    self.found(w!, text, from, 1)
-  # The first `n` groups, of which the first one is the match itself
-  fn found(self, w: inout Work, text: Str, from: Int, n: Int, c: cap pcre.Pcre) -> [Int]:
+  fn span(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> Span?:
     let p = self.pcre
     if p is pcre.Pattern:
-      let base = w.base
-      let g = self.ask(w!, p, text, base, from, self.names.len())
-      return if g.is_empty() then g else g[0..n * 2]
-    if self.exact:
-      let i = self.needle[0].find(text, from)
-      return if i < 0 then [] else [i, i + self.needle[0].bytes.len()]
+      let g = self.ask(w!, p, text, w.base, from, self.names.len())
+      return span_of(g)
     var at = from
-    while self.whole:
+    while self.exact or self.whole:
       let i = self.needle[0].find(text, at)
-      return [] if i < 0
-      let c = self.alone(text, i)
-      return [i, i + self.needle[0].bytes.len()] if c == YES
+      return None if i < 0
+      let c = if self.exact then YES else self.alone(text, i)
+      return Span(from: i, to: i + self.needle[0].bytes.len()) if c == YES
       break if c == MAYBE
       at = i + 1
-    # One automaton finds the end, and the other one goes back from there. Only the groups inside need the slow way.
+    # One automaton finds the end, and the other one goes back from there.
     let end = w.dfa.find!(self.nfa, text, from, false, false)
-    return [] if end == engine.NONE
+    return None if end == engine.NONE
     let start = if end >= 0 then self.start(w!, text, end, from) else engine.UNSURE
-    return [start, end] if n == 1 and start >= 0
-    let g = if start >= 0 then w.matcher.find!(self.nfa, text, start, end, true) else w.matcher.find!(self.nfa, text, from, text.len(), false)
-    if g.is_empty() then g else g[0..n * 2]
+    return Span(from: start, to: end) if start >= 0
+    let g = w.matcher.find!(self.nfa, text, from, text.len(), false)
+    span_of(g)
 
   # Where the match that ends at `end` starts, but not before `least`. UNSURE if only the matcher can tell.
   fn start(self, w: inout Work, text: Str, end: Int, least: Int) -> Int:
@@ -247,6 +245,10 @@ struct Regex:
     let start = w.behind[0].find_back!(back, text, end, least)
     w.back = back
     start
+
+# The match itself among its groups
+fn span_of(g: [Int]) -> Span?:
+  if g.is_empty() then None else Span(from: g[0], to: g[1])
 
 # The line with position `i`, which starts at `least` or later
 fn line_around(text: Str, i: Int, least: Int) -> Span:
@@ -353,9 +355,10 @@ test "where many matches are":
     var w = re.work(pcre.Missing())
     var at = 0
     while at <= text.len():
-      let g = re.span(w!, text, at, pcre.Missing())
+      let m = re.span(w!, text, at, pcre.Missing())
+      let g: [Int] = if m is Span then [m.from, m.to] else []
       var new = re.work(pcre.Missing())
-      assert re.span(new!, text, at, pcre.Missing()) == g
+      assert re.span(new!, text, at, pcre.Missing()) == m
       assert g == first(re.groups(w!, text, at, pcre.Missing()))
       at = if g.is_empty() then text.len() + 1 else max(g[1], g[0] + 1)
     assert w.behind.len() == 1
