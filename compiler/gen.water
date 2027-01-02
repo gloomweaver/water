@@ -8353,7 +8353,7 @@ fn check_impl(g: inout Gen, p: Prog, t: Int, x: prog.Impl, pos: Pos) -> () | Err
   return fail("E105", x.of.pos, "a struct implements one capability at a time, and `" + g.ts.show(c) + "` is a bundle") if g.ts.kind(c) != CAP
   let ops = cap_ops(g!, p, c)?
   let own = g.ts.all[t].module == 0 or p.mods[g.ts.all[t].module].name == "std.test"
-  let root = not own and g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
+  let root = not own and g.ts.all[c].module == 0 and not ops.is_empty() and native_fn(p, g.ts.all[c].id, ops[0].name).has_value()
   return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or limits.is_c(g.ts.all[c].id)
   var rets: [Int] = []
   impl_of(g!, p, t, c, ops, pos, rets!)?
@@ -8586,6 +8586,11 @@ fn given_cap(g: inout Gen, p: Prog, t: Int, whom: Str) -> Int | Error:
   t
 fn a_within(g: Gen, a: Int, b: Int) -> Bool:
   not g.ts.all[a].limits.is_empty() and limits.excess(g.ts.all[a].id, g.ts.all[a].limits, g.ts.all[b].limits) == ""
+# The function of the prelude behind an operation of the system's own capability, such as `native_Fs_read`
+fn native_fn(p: Prog, id: Str, op: Str) -> emit.FnRef?:
+  if id.starts_with("::") then std_fn(p, native_name(id, op)) else None
+fn native_name(id: Str, op: Str) -> Str:
+  "native_" + id[2..].replace(".", "") + "_" + op
 fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   var cells = []
   var i = g.ts.all[t]
@@ -8607,10 +8612,12 @@ fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
       cells.push!("l " + native_cap(g!, p, c, pos, whom)?)
   else if i.kind == CAP:
     cells.push!("l 0")
-    for op in cap_ops(g!, p, t)?:
-      let name = if i.id.starts_with("::") then "native_" + i.id[2..].replace(".", "") + "_" + op.name else ""
-      let f = std_fn(p, name) else:
-        return fail("E105", pos, "the system has no `" + g.ts.show(t) + "` to give to `main`; bind it with `with`")
+    let ops = cap_ops(g!, p, t)?
+    for op in ops:
+      let f = native_fn(p, i.id, op.name) else:
+        # The second one is for those who work on the prelude.
+        return fail("E105", pos, "the system has no `{g.ts.show(t)}` to give to `main`; bind it with `with`") if not ops.any(o => native_fn(p, i.id, o.name).has_value())
+        return fail("E105", pos, "the prelude has no function `{native_name(i.id, op.name)}` for `{g.ts.show(t)}`")
       cells.push!("l " + g.version!(p, f, true))
   else:
     return fail("E105", pos, "`main` takes only capabilities")
