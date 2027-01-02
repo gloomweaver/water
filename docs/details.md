@@ -90,6 +90,7 @@ places. It does not see what a macro of yours makes.
 | `io.join`, `io.name`, `io.parent`, `io.extension` of `std.io` | `path.join`, `path.name`, `path.parent`, `path.ext`, with the import |
 | the names `catch`, and `enum` of a macro | `catch_` and `enum_` |
 
+* **`water:` in [`project.water`](permissions.md#projectwater)** stays as it is. Write the new version there once the code is changed.
 * **What it only names:** code whose order changed, if both parts do something that the other one or somebody outside can see; `parent` and `join` with parts that can be empty;
   `http.serve`; a `cli.UsageErr` as text; tasks in a program with C code; and `comptime:` blocks whose value has no type in the source.
 * **What it does not see:** a `cli.UsageErr` that becomes text without a type next to it, and code in texts, such as for `eval`.

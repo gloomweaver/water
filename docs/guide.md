@@ -474,6 +474,7 @@ do more than calculate. `load` has `fs`, so it can read files, but not print.
 project:
   name: "minutes"
   version: "0.1.0"
+  water: "0.7.1"
   main: "main.water"
 
 app:
