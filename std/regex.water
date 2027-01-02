@@ -193,6 +193,8 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   # What each match begins with, if the needle is further behind, as in `user_\\d+@example\\.com`. A single letter or digit is everywhere.
   let start: [Int] = if only.is_empty() or leads(p.tree, need) then [] else leading(p.tree)
   let lead: [Int] = if start.len() > 1 then start else []
+  let first = packed(only)
+  let second = packed(lead)
   # Several texts, of which every match contains one
   let many = if need.len() > 1 then words.new(need) else ""
   var flags = 0
@@ -206,9 +208,9 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   for k in 1..p.names.len():
     names += p.names[k] + "\n"
 
-  var head = [p.names.len(), flags, names.len(), only.len()]
+  var head = [p.names.len(), flags, names.len(), first.len()]
   var out: [U8] = []
-  for x in [..only, ..lead]:
+  for x in [..first, ..second]:
     put(out!, x, 4)
   for i in 0..many.len():
     out.push!(many[i])
@@ -238,11 +240,17 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
     head.push!(0)
   head.push!(n.words.len())
   head.push!(many.len())
-  head.push!(lead.len())
+  head.push!(second.len())
   var numbers: [U8] = []
   for x in head:
     put(numbers!, x, 4)
   numbers.text() + names + out.text()
+
+# A needle as numbers: the places to look at first, and its units
+fn packed(units: [Int]) -> [Int]:
+  return [] if units.is_empty()
+  let n = needle.Needle.new(units)
+  [n.a, n.b, n.c, Int(n.rare), ..units]
 
 # The whole table, or None if it is too large
 fn table(n: engine.Nfa, back: Bool) -> engine.Dfa?:
@@ -544,11 +552,12 @@ const SMALL = 16384
 # In a short text, looking for a needle first takes longer than it saves.
 const SHORT = 256
 
+# Reads what `packed` wrote.
 fn needle_at(code: Str, at: Int, len: Int) -> needle.Needle:
   var units: [Int] = []
-  for i in 0..len:
+  for i in 4..len:
     units.push!(get4(code, at + i * 4))
-  needle.Needle.new(units)
+  needle.Needle.known(units, get4(code, at), get4(code, at + 4), get4(code, at + 8), get4(code, at + 12) == 1)
 
 fn plan(code: Str, groups: Bool, len: Int) -> Plan:
   let names = get4(code, 8)
