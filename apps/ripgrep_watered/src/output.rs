@@ -208,6 +208,17 @@ impl Output {
             return;
         }
         self.fresh = false;
+        self.apart(p);
+        if p.heading && p.names {
+            self.link(1, 1);
+            self.name(p);
+            self.unlink();
+            add!(self.text, if p.a.null { "\0" } else { p.eol });
+        }
+    }
+
+    // What stands between two files. In front of the first one in `text`, only `flush` knows if there is another one before it.
+    fn apart(&mut self, p: &Plan) {
         if self.start == 0 {
             self.leads = true;
         } else if let Some(between) = &p.between {
@@ -216,12 +227,6 @@ impl Output {
             if !self.alone {
                 self.marks += self.text.n() - self.start;
             }
-        }
-        if p.heading && p.names {
-            self.link(1, 1);
-            self.name(p);
-            self.unlink();
-            add!(self.text, if p.a.null { "\0" } else { p.eol });
         }
     }
 
@@ -600,8 +605,8 @@ impl Output {
         if self.count == 0 {
             return;
         }
-        if self.fresh && self.text.is_empty() {
-            self.leads = !self.alone;
+        if self.fresh && !self.alone {
+            self.apart(p);
         }
         if p.names {
             self.link(1, 1);
