@@ -279,6 +279,7 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
     "arms" -> many_arms(j, set, w)
     "size" -> size(set, w)
     "free" -> free(set)
+    "operators" -> operators(set)
     "parts" -> in_parts(set)
     "thin" -> thin(j, set)
     "constants" -> constants(set)
@@ -581,6 +582,7 @@ fn options(jobs: inout [Job], set: Setup):
   jobs.push!(Job(kind: "told", name: "what commands say on a terminal"))
   jobs.push!(Job(kind: "size", name: "programs without `eval`"))
   jobs.push!(Job(kind: "free", name: "a type made with `new` costs nothing"))
+  jobs.push!(Job(kind: "operators", name: "an operator of a struct is the same call as a function"))
   for b in set.backends:
     jobs.push!(Job(kind: "small", name: "hello world is small", src: b))
   jobs.push!(Job(kind: "constants", name: "a constant is not computed again after a change elsewhere"))
@@ -663,6 +665,19 @@ fn free(set: Setup, sys: cap System) -> Str | Fail:
     return o.err if o.code != 0
     made.push!(re"[0-9]+".replace(o.out, "0"))
   if made[0] == made[1] then "" else differs(made[1], made[0], "")
+# Compares the lines without their order, because the functions come in another one. Each step has its own line in `main`,
+# because the argument of a method may make it copy the value on the left.
+fn operators(set: Setup, sys: cap System) -> Str | Fail:
+  let file = set.dir + "/operators.water"
+  let code = "struct Vec:\n  x: F64\n  y: F64\n\n  fn add(self, b: Vec) -> Vec:\n    Vec(x: self.x + b.x, y: self.y + b.y)\n  fn mul(self, k: F64) -> Vec:\n    Vec(x: self.x * k, y: self.y * k)\n"
+  let main = "fn main(io: cap Stdio):\n  let a = Vec(x: 1.0, y: 2.0)\n  let b = Vec(x: 3.0, y: 4.0)\n  let c = b.mul(2.0)\n  io.print(\"{{a.add(c)}}\")\n"
+  var made: [Str] = []
+  for src in [code + main, (code + main).replace("fn add", "fn +").replace("fn mul", "fn *").replace("b.mul(2.0)", "b * 2.0").replace("a.add(c)", "a + c")]:
+    sys.fs.write(file, src)?
+    let o = water(set, [], ["ir", file], "")?
+    return o.err if o.code != 0
+    made.push!(re"[0-9]+".replace(o.out, "0").split("\n").sort().join("\n"))
+  if made[0] == made[1] then "" else differs(made[0], made[1], "")
 # A release build of a large program compiles only the parts that changed. Here a part has 30 lines, so that a small program has several.
 fn in_parts(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/parts"

@@ -191,7 +191,7 @@ file      = {item}
 item      = import | cimport | fn | struct | error | enum | impl | capdecl | capbundle | alias | newtype | const | macro | test | macrocall | attribute
 import    = 'import' path ['as' NAME]
 cimport   = '#import' STRING ['as' NAME] [BLOCK('blocking' ':' '[' [NAME {',' NAME}] ']')]
-fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
+fn        = 'fn' (NAME | '+' | '-' | '*' | '/') [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
 generics  = '<' NAME {NAME} '>'
 param     = 'self' | NAME ':' [mode] type
 mode      = 'let' | 'inout' | 'sink'
@@ -225,6 +225,7 @@ path      = NAME {'.' NAME}
 * An `enum` is a type with a few names as its values (2.6). A line with anything but one name is an error (`G007`).
 * `type A = Int` is another name for `Int`, and `type A = new Int` is a type of its own (2.6). `new` takes the whole type to its right, also `Int | Str`.
 * `private` and `impl` are ordinary names everywhere else. What they mean is in [permissions.md](permissions.md).
+* A sign as the name of a function is for the [operators of a struct](#operators-of-a-struct), and an error elsewhere (`G007`).
 * An `attribute` stands on a line of its own before the item or member that it changes (2.8). As the last `Group` it is an error (`G001`).
 
 ### 2.3 Types
@@ -668,6 +669,39 @@ type Celsius = new F64:
 * **Inside** can be any type of values: lists, structs, functions, `Int?`, or another type made with `new`. A capability is an error (`E105`), and so is a type inside itself without a list (`E110`).
 * **Parameters:** `type Id<T> = new Int` has a parameter that it does not use, so that `Id<User>` and `Id<Order>` are two types. `Id<User>(7)` makes one, or `Id(7)` where the type is known.
 * `@json` before it reads and writes what is inside, see [library.md](library.md#json-for-structs-json). Random values in tests are made for what is inside, and shown like that.
+
+#### Operators of a Struct
+
+A function with a sign as its name says what the sign means for a struct:
+
+```water
+struct Vec:
+  x: F64
+  y: F64
+
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x, y: self.y + b.y)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k, y: self.y * k)
+  fn -(self) -> Vec:
+    self * -1.0
+
+fn middle(a: Vec, b: Vec) -> Vec:
+  a + (b + -a) * 0.5
+fn fall(speed: inout Vec, dt: F64):
+  speed += Vec(x: 0.0, y: -9.81) * dt
+```
+
+`a + b` calls `fn +` with `a` as `self`. It costs what a call of a method costs.
+
+* **Which:** `+`, `-`, `*` and `/` take `self` and one more value. `-` with `self` alone is `-a`, and a struct can have both. They bind as they do for numbers.
+* **The right side** can have another type, and so can the result. A plain number takes the type that the function asks for, so `v * 2` works. A struct has one `fn *`, as it has one function of any other name.
+* **A number on the left** works for `*`: `2.0 * v` is `v * 2.0`. For the others it is an error (`E100`).
+* **`+=`, `-=`, `*=` and `/=`** follow from the operator, whose result has to be of the same type. Nobody writes them.
+* **`==`** compares the fields, as for every struct. `<`, `%` and the operators that wrap, such as `+%`, don't work on a struct.
+* **No capabilities:** an operator takes none (`G007`), no side of it holds one (`E105`), and it calls nothing that needs one, also not through other functions (`E108`). It changes neither side.
+* **Only structs** have them, also those with type parameters. An `error` has none, and a type made with `new` has those of what is inside (`G007`).
+* **Generic code** asks for nothing: `sum += x` in `fn total<T>` works for every `T` with a `+`.
 
 `x is T` tests whether a union holds a `T`, which may itself be a union: `result is NotFound | BadLine`. A test that is always true (`E102`) or never true (`E100`) is an error. Where the answer is known, a variable has the type that was found:
 

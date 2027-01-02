@@ -242,6 +242,7 @@ Item(name: "tea", cents: 250, count: 3)
 * Make a struct with the names of its fields. A field with a value behind `=` can be left out.
 * A method has `self` first. One that changes the struct says `self: inout Self`, and is called with `!`.
 * Every struct can be printed and compared with `==`.
+* A function with a sign as its name, such as `fn +(self, b: Vec) -> Vec`, says what `a + b` means for a struct. So do `-`, `*` and `/`, see [syntax.md](syntax.md#operators-of-a-struct).
 
 Two numbers that mean different things can have types of their own, so that nobody mixes them up:
 

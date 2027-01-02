@@ -426,7 +426,7 @@ fn sum(g: inout Gen, p: Prog, b: ast.Bin, e: Expr) -> V | Error:
   # As in `value`
   let place = debug.part(g!, p, e.pos)
   exclusive(g!, [walk.of(b.sides[0]), walk.of(b.sides[1])], [])?
-  let s = both(g!, p, b.sides[0], b.sides[1], INT, false)?
+  let s = operands(g!, p, b, INT)?
   g.leave_call!()
   debug.go_back(g!, place)
   let x = s[0]
@@ -1223,7 +1223,8 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
       return ()
   # `distance *= 2`
   let scales = (g.ts.all[t].wraps or t == DURATION) and (a.op == "*=" or a.op == "/=") or a.op == ">>=" and g.ts.kind(t) == SIMD
-  var v = if not scales then expr_ty(g!, p, a.value, t)? else if t == DURATION then expr_ty(g!, p, a.value, INT)? else expr(g!, p, a.value, t)?
+  let f = own_operator(g, p, a.op[0..a.op.len() - 1], t)
+  var v = if f is emit.FnRef then expr(g!, p, a.value, other_side(g!, p, f)?)? else if not scales then expr_ty(g!, p, a.value, t)? else if t == DURATION then expr_ty(g!, p, a.value, INT)? else expr(g!, p, a.value, t)?
   if a.op == "=":
     let n = a.target.kind
     if n is Name:
@@ -1247,7 +1248,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
       g.o!("call $rt_str_append(l {l.addr}, l {v.r})")
       return ()
     let old = g.read!(l)
-    let new = arith(g!, p, a.op[0..a.op.len() - 1], old, v, pos)?
+    let new = arith(g!, p, a.op[0..a.op.len() - 1], old, v, if f is emit.FnRef then a.at else pos)?
     v = g.conv!(p, new, t, pos)?
   if t == STR and v.shared != OWN and l.row == "" and not l.counted and is_part_of(a.value, a.target):
     # `rest = rest[5..]` only moves the start.
@@ -1471,6 +1472,52 @@ fn both(g: inout Gen, p: Prog, a: Expr, b: Expr, w: Int, strict: Bool) -> [V] | 
   let y = expr(g!, p, b, x.t)?
   return [x, g.conv!(p, y, x.t, b.pos)?] if strict
   [x, y]
+
+# The same for `a + b` and its kind, where the function of a struct says what the other side is.
+fn operands(g: inout Gen, p: Prog, b: ast.Bin, w: Int) -> [V] | Error:
+  let first = Int(walk.is_lit(b.sides[0]) and not walk.is_lit(b.sides[1]))
+  let x = expr(g!, p, b.sides[first], w)?
+  let f = own_operator(g, p, b.op, x.t)
+  let y = expr(g!, p, b.sides[1 - first], if f is emit.FnRef then other_side(g!, p, f)? else x.t)?
+  if first == 0 then [x, y] else [y, x]
+
+# ------------------------------------------------------------- operators of structs
+
+fn is_plain_struct(g: Gen, t: Int) -> Bool:
+  t >= 0 and g.ts.kind(t) == STRUCT and t != NONE and not g.ts.all[t].wraps
+# `fn +` of the struct `t`, or nothing
+fn own_operator(g: Gen, p: Prog, op: Str, t: Int) -> emit.FnRef?:
+  if is_plain_struct(g, t) and ast.OPERATORS.contains(op) then g.struct_fn(p, t, op) else None
+fn other_side(g: inout Gen, p: Prog, f: emit.FnRef) -> Int | Error:
+  let ps = param_types(g!, p, p.funs[f.fun], Vars(names: f.names, types: f.types).env(f.module, f.own))?
+  ps[1].t
+# `x + y`, if one of them is a struct
+fn arith_own(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
+  let f = own_operator(g, p, o, x.t)
+  return call_operator(g!, p, f, x, y, pos) if f is emit.FnRef
+  # `2.0 * v` is `v * 2.0`.
+  let swapped = own_operator(g, p, o, y.t)
+  let number = g.ts.is_int(x.t) or g.float(x.t)
+  return call_operator(g!, p, swapped, y, x, pos) if swapped is emit.FnRef and number and o == "*"
+  let here = is_plain_struct(g, x.t)
+  let t = if here then x.t else y.t
+  let hint = if not ast.OPERATORS.contains(o) then g.value_hint(t) else if here then "; it has no `fn {o}`" else if swapped is emit.FnRef then "; the value with `fn {o}` stands on the left" else ""
+  fail("E100", pos, "`{o}` does not work on `{g.ts.show(x.t)}`" + (if g.ts.same(x.t, y.t) then "" else " and `{g.ts.show(y.t)}`") + hint)
+fn call_operator(g: inout Gen, p: Prog, f: emit.FnRef, x: V, y: V?, pos: Pos) -> V | Error:
+  let fun = p.funs[f.fun]
+  let env = Vars(names: f.names, types: f.types).env(f.module, f.own)
+  let ps = at_call(param_types(g!, p, fun, env), pos)?
+  let ret = at_call(ret_type(g!, p, fun, env), pos)?
+  g.notes.owner_at!(pos, x.t)
+  var args = [emit.Pass(t: x.t, r: x.r)]
+  if y is V:
+    let found = g.ts.show(y.t)
+    let v = g.conv!(p, y, ps[1].t, pos) else:
+      let t = g.ts.show(x.t)
+      return fail("E100", pos, "`{fun.name.s}` of `{t}` takes `{g.ts.show(ps[1].t)}`, not `{found}`")
+    args.push!(emit.Pass(t: v.t, r: v.r))
+  let r = g.emit_call!(g.instance!(p, f), "", args, ret)
+  after_call(g!, r, ret, Local())
 
 # ------------------------------------------------------------- expressions
 
@@ -1897,6 +1944,10 @@ fn unary(g: inout Gen, p: Prog, u: ast.Un, w: Int, pos: Pos) -> V | Error:
       let n = a.kind
       return number(g!, "-" + n.text, w, pos) if n is ast.Num
       let v = expr(g!, p, a, w)?
+      if is_plain_struct(g, v.t):
+        let f = g.struct_fn(p, v.t, ast.NEG) else:
+          return fail("E100", pos, "`-` does not work on `{g.ts.show(v.t)}`; it has no `fn -(self)`")
+        return call_operator(g!, p, f, v, None, pos)
       let t = g.ts.bare(v.t)
       if not g.ts.is_int(t) and t != DURATION and not g.float(t):
         return fail("E100", pos, "`-` needs a number, not `" + g.ts.show(v.t) + "`" + g.value_hint(v.t))
@@ -2987,7 +3038,7 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
     return joined_sum(g!, p, b, pos) if left is ast.Bin and left.op == "+" and (is_text(b.sides[1]) or adds_text(b.sides[0]))
   let compares = is_comparison(o)
   let w = if want >= 0 and not compares and (g.ts.is_int(max(want, 0)) or want == DURATION or g.float(want)) then want else ANY
-  let s = both(g!, p, b.sides[0], b.sides[1], w, false)?
+  let s = if compares then both(g!, p, b.sides[0], b.sides[1], w, false)? else operands(g!, p, b, w)?
   let x = s[0]
   let y = s[1]
   return never() if x.t == NEVER or y.t == NEVER
@@ -3135,6 +3186,7 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     if g.ts.is_cap(v.t) or g.ts.show(v.t).starts_with("limited "):
       let side = if v.r == x.r then "left" else "right"
       return fail("E100", pos, "`{o}` needs values, but its {side} side is a capability (`" + g.ts.show(v.t) + "`). Call one of its functions there")
+  return arith_own(g!, p, o, x, y, pos) if is_plain_struct(g, x.t) or is_plain_struct(g, y.t)
   return arith_new(g!, p, o, x, y, pos) if g.ts.all[x.t].wraps or g.ts.all[y.t].wraps
   if x.t == DURATION or y.t == DURATION:
     let gives = match o:
@@ -8067,7 +8119,7 @@ fn can_ask(g: Gen, p: Prog, f: emit.FnRef) -> Bool:
   let m = p.mods[f.module]
   return false if g.for_macro or f.module == 0
   let name = p.funs[f.fun].name.s
-  return false if name == "main" and f.own < 0
+  return false if name == "main" and f.own < 0 or p.funs[f.fun].is_operator()
   # A function of an `impl` is called through its capability, whose signature is fixed.
   if f.own >= 0 and g.ts.kind(f.own) == STRUCT:
     for x in p.structs[g.ts.all[f.own].decl].impls:
@@ -8081,6 +8133,9 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   return fail("E135", f.name.pos, why) if why != ""
   let ps = param_types(g!, p, f, env)?
   let ret = ret_type(g!, p, f, env)?
+  if f.is_operator():
+    for x in ps:
+      return fail("E105", x.name.pos, "an operator takes no capability, and `{g.ts.show(x.t)}` holds one; make it a function with a name") if g.ts.holds(x.t)
   var fx = g.fx(ret, env, emit.Outer.No)
   if p.session and f.name.s == "main" and j.f.module == p.mods.len() - 1:
     fx.closed = INPUT

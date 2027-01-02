@@ -302,6 +302,8 @@ fn mark_here(gs: [Node], at: At) -> Int:
   return gs[at.i].kids[at.p].mark if more(at)
   0
 
+fn is_cap(ty: Ty?) -> Bool:
+  ty is Ty and ty.kind is ast.CapOf
 fn wrong(gs: [Node], at: At, code: Str, msg: Str) -> Error:
   reader.fail(code, here(gs, at), msg)
 
@@ -854,6 +856,7 @@ struct Parser:
     Ty(kind: ())
 
   fn fun(self: inout Self, gs: [Node], at: inout At, bare: Bool) -> Fun | Error:
+    return wrong(gs, at, "G007", "only a `struct` can say what an operator means") if is_kind(gs, at, reader.OP)
     let n = name(gs, at!)?
     let g = generics(gs, at!)?
     let ps = self.params!(gs, at!, bare)?
@@ -861,6 +864,23 @@ struct Parser:
     let body = self.body!(gs, at!)?
     done(gs, at)?
     Fun(name: n, generics: g, params: ps, ret: ret, body: body)
+
+  # `fn +(self, b: Vec) -> Vec:` in a struct says what `a + b` means.
+  fn operator(self: inout Self, gs: [Node], at: inout At) -> Fun | Error:
+    let op = gs[at.i].kids[at.p]
+    return wrong(gs, at, "G007", "a struct can only say what `+`, `-`, `*` and `/` mean") if not ast.OPERATORS.contains(op.text)
+    at.p += 1
+    let ps = self.params!(gs, at!, false)?
+    let ret = self.result!(gs, at!)?
+    let body = self.body!(gs, at!)?
+    done(gs, at)?
+    let takes = ps.len() == 2 or ps.len() == 1 and op.text == "-"
+    if not takes or ps[0].name.s != "self" or ps[1..].any(x => x.name.s == "self" or is_cap(x.ty)):
+      let other = if op.text == "-" then ", or only `self` for `-a`" else ""
+      return reader.fail("G007", op.pos, "`{op.text}` takes `self` and one more value{other}, and no capability")
+    for x in ps:
+      return reader.fail("G007", x.name.pos, "an operator does not change its sides, so `{x.name.s}` cannot be `inout` or `sink`") if x.mode == ast.INOUT or x.mode == ast.SINK
+    Fun(name: Name(s: op.text, mark: op.mark, pos: op.pos), params: ps, ret: ret, body: body)
 
   fn item(self: inout Self, gs: [Node], at: inout At) -> Item | Error:
     let t = gs[at.i].kids[0]
@@ -965,6 +985,8 @@ struct Parser:
       for m in ms:
         if m is ast.Field:
           return reader.fail("G007", m.name.pos, "a type made with `new` holds one value, so only functions can stand here")
+        if m is Fun and ast.OPERATORS.contains(m.name.s):
+          return reader.fail("G007", m.name.pos, "a type made with `new` has the operators of what is inside; a `struct` can have its own")
     ast.StructDecl(name: n, generics: g, members: [of, ..ms], wraps: true)
   # `enum When:` with a name on each line. Only a macro of the library, such as `@json`, can add functions.
   fn enum_decl(self: inout Self, gs: [Node], at: inout At) -> ast.StructDecl | Error:
@@ -1000,7 +1022,8 @@ struct Parser:
         return false
       into.push!(a)
     else if eat(gs, q!, "fn"):
-      into.push!(self.fun!(gs, q!, false)?)
+      let op = not fails and is_kind(gs, q, reader.OP)
+      into.push!(if op then self.operator!(gs, q!)? else self.fun!(gs, q!, false)?)
     else if fails and is_kind(gs, q, reader.ID) and (gs[i].kids.len() == 1 or kind_at(gs, q, 1, reader.BLOCK)):
       # One error of a group, such as `Denied` or `Other:` with fields of its own
       let n = name(gs, q!)?
@@ -1242,9 +1265,9 @@ struct Parser:
         if more(at) and is_assignment(gs[at.i].kids[at.p]):
           let ns = gs[at.i].kids
           return reader.fail("G013", t.pos, "this cannot be assigned to") if not is_place(ns, at.p)
-          let op = ns[at.p].text
+          let op = ns[at.p]
           at.p += 1
-          ast.Assign(op: op, target: e, value: self.expr!(gs, at!, 0)?)
+          ast.Assign(op: op.text, at: op.pos, target: e, value: self.expr!(gs, at!, 0)?)
         else if more(at) and is_at(gs, at, 0, "else"):
           self.otherwise!(gs, at!, ast.Let(changes: false, name: Name(s: "_", mark: ast.BARE, pos: t.pos), ty: None, value: e))?
         else:

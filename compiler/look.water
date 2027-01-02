@@ -313,6 +313,11 @@ struct Index:
           n.s += "." + m.name
         n
       _ -> Name(s: "")
+  # An operator, which a struct may have as the function `key`
+  fn operator(self: inout Self, x: Look, pos: Pos, op: Str, key: Str):
+    let owner = x.g.notes.owners.get(notes.key(pos))
+    if owner is Int:
+      self.refer!(pos, op, 0, self.fun_def(x.l.p, funs_of(x, owner).get(key)), false)
   # Where the member `m` is declared
   fn member(self, x: Look, m: ast.Member) -> Int:
     let owner = x.g.notes.owners.get(notes.key(m.at))
@@ -400,7 +405,9 @@ struct Index:
       l: ast.ListOf -> self.exprs!(x, l.items)
       j: ast.Joined -> self.exprs!(x, j.parts)
       v: ast.Env -> self.exprs!(x, v.args.map(a => a.value))
-      b: ast.Bin -> self.exprs!(x, b.sides)
+      b: ast.Bin:
+        self.operator!(x, e.pos, b.op, b.op)
+        self.exprs!(x, b.sides)
       c: ast.Chain -> self.exprs!(x, c.sides)
       q: ast.Each:
         self.expr!(x, q.items[0])
@@ -412,6 +419,8 @@ struct Index:
       u: ast.Un:
         if u.op == "!":
           self.changed!(x, walk.root(u.of[0]))
+        if u.op == "neg":
+          self.operator!(x, e.pos, "-", ast.NEG)
         self.expr!(x, u.of[0])
       m: ast.Member:
         let to = self.member(x, m)
@@ -573,6 +582,8 @@ struct Index:
         self.others!(x, l.other)
         self.bind!(l.name, Def(name: "", kind: Kind.Local, pos: l.name.pos, changes: l.changes, typed: l.ty.has_value(), plain: self.is_plain(x.l.p, l.value)))
       a: ast.Assign:
+        let op = a.op[0..a.op.len() - 1]
+        self.operator!(x, a.at, op, op)
         let n = walk.root(a.target)
         self.changed!(x, n)
         # The variable alone is only written. In `x.f = 1` and `x += 1` too, nobody reads what it holds.
@@ -702,7 +713,7 @@ struct Index:
                 if not s.wraps:
                   self.field!(f, own)
               f: ast.Fun:
-                let k = if at < 0 then -1 else p.structs[at].funs.get(f.name.s) ?? -1
+                let k = if at < 0 then -1 else p.structs[at].funs.get(f.key()) ?? -1
                 self.add!(Def(name: f.name.s, kind: Kind.Method, pos: f.name.pos, at: k, parent: own), f.name.mark)
               _ -> ()
         i: ast.Impl:

@@ -192,10 +192,28 @@ struct Parser:
     "{head} {params} {self.result!()?}"
   # From the name on
   fn function(self: inout Self) -> Str | reader.Err:
+    return self.fail("G007") if self.has("op")
     let head = self.signature!()?
     let body = self.body!()?
     self.done()?
     "(fn {head} {body})"
+  # In a struct, the same with `+`, `-`, `*` or `/` as the name
+  fn operator(self: inout Self) -> Str | reader.Err:
+    let wrong = self.fail("G007")
+    let op = self.take!().text
+    return wrong if not ["+", "-", "*", "/"].contains(op)
+    let params = self.params!()?
+    let ps = self.groups[self.g].kids[self.i - 1].kids
+    let result = self.result!()?
+    let body = self.body!()?
+    self.done()?
+    let others = ps.filter(p => p.kids[0].text != "self")
+    return wrong if ps.len() > 2 or others.len() != ps.len() - 1 or ps[0].kids[0].text != "self" or others.is_empty() and op != "-"
+    for p in others:
+      return wrong if p.kids[2].text == "cap" or p.kids[3..].any(k => k.text == "cap") and ["let", "inout", "sink"].contains(p.kids[2].text)
+    for p in ps:
+      return reader.Err(code: "G007", pos: p.pos) if p.kids.len() > 2 and ["inout", "sink"].contains(p.kids[2].text)
+    "(fn {op} {params} {result} {body})"
   fn method(self: inout Self) -> Str | reader.Err:
     self.need!("fn", "G007")?
     self.function!()
@@ -318,6 +336,7 @@ struct Parser:
         let members = b.each!(p => p.member!(false))?
         for g in b.groups:
           return reader.Err(code: "G007", pos: g.pos) if g.kids.len() > 1 and g.kids[0].kind == "id" and g.kids[1].text == ":"
+          return reader.Err(code: "G007", pos: g.kids[1].pos) if g.kids.len() > 1 and g.kids[0].text == "fn" and g.kids[1].kind == "op"
         return "(new {head} (field value {of}) {members})"
       "const":
         self.i += 1
@@ -372,7 +391,8 @@ struct Parser:
   # In a struct, or in an error, whose members can be cases
   fn member(self: inout Self, cases: Bool) -> Str | reader.Err:
     return self.attribute!() if self.at("@")
-    return self.function!() if self.eat!("fn")
+    if self.eat!("fn"):
+      return if self.has("op") and not cases then self.operator!() else self.function!()
     return self.field!() if not cases or not self.has("id") or self.count() > 1 and not self.has_at(1, "block")
     let name = self.name!()?
     return "(case {name})" if not self.more()

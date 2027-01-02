@@ -1,0 +1,198 @@
+=== an operator of a struct
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = v + v * 2 + 0.5 * v
+--- ok
+=== another type on the right
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = v + 1.0
+--- error E100 9:13
+=== a product of two, where the struct has one with a number
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = v * v
+--- error E100 9:13
+=== a number on the left works only for `*`
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = 1.0 + v
+--- error E100 9:15
+=== an operator that the struct does not have
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = v - v
+--- error E100 9:13
+=== the sign, which is a function of its own
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = -v
+--- error E100 9:11
+=== no order
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = v < v
+--- error E100 9:13
+=== operators that no struct can have
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn main():
+  let v = Vec(x: 1.0)
+  let _ = v +% v
+--- error E100 9:13
+=== `+=` needs a result of the same type
+struct Day:
+  n: Int
+  fn -(self, b: Day) -> Int:
+    self.n - b.n
+fn main():
+  var d = Day(n: 1)
+  d -= Day(n: 2)
+--- error E100 7:3
+=== the same operator twice
+struct Day:
+  n: Int
+  fn +(self, b: Int) -> Day:
+    self
+  fn +(self, b: Day) -> Day:
+    self
+--- error E122 5:6
+=== `-` with one side and with two
+struct Day:
+  n: Int
+  fn -(self, b: Int) -> Day:
+    Day(n: self.n - b)
+  fn -(self) -> Day:
+    Day(n: -self.n)
+fn main():
+  let _ = -Day(n: 1) - 2
+--- ok
+=== an operator that needs a capability through other functions
+struct Money:
+  cents: Int
+  fn +(self, b: Money) -> Money:
+    let _ = now()
+    Money(cents: self.cents + b.cents)
+fn now() -> Duration:
+  later()
+fn later(clock: cap Clock) -> Duration:
+  clock.now()
+fn main(clock: cap Clock):
+  with clock
+  let _ = Money(cents: 1) + Money(cents: 2)
+--- error E108 4:13
+=== the same with a stand-in
+struct Money:
+  cents: Int
+  fn +(self, b: Money) -> Money:
+    with clock = Clock:
+      fn now():
+        1.s
+      fn monotonic():
+        1.s
+      fn sleep(t):
+        ()
+    let _ = now()
+    Money(cents: self.cents + b.cents)
+fn now() -> Duration:
+  later()
+fn later(clock: cap Clock) -> Duration:
+  clock.now()
+fn main(clock: cap Clock):
+  with clock
+  let _ = Money(cents: 1) + Money(cents: 2)
+--- ok
+=== the same in an operator that nothing uses
+struct Money:
+  cents: Int
+  fn +(self, b: Money) -> Money:
+    let _ = now()
+    Money(cents: self.cents + b.cents)
+fn now() -> Duration:
+  later()
+fn later(clock: cap Clock) -> Duration:
+  clock.now()
+fn main(clock: cap Clock):
+  with clock
+  let _ = now()
+--- error E108 4:13
+=== a struct that holds a capability
+struct Log:
+  io: cap Stdio
+  fn +(self, line: Str) -> Log:
+    self.io.print(line)
+    self
+fn main(io: cap Stdio):
+  let _ = Log(io: io) + "a"
+--- error E105 3:8
+=== generic code with a type that has no such operator
+struct Day:
+  n: Int
+fn total<T>(xs: [T], start: T) -> T:
+  var sum = start
+  for x in xs:
+    sum += x
+  sum
+fn main():
+  let _ = total([Day(n: 1)], Day(n: 0))
+--- error E100 6:5
+=== one side changes what the other one uses
+struct Vec:
+  x: F64
+  fn +(self, b: Vec) -> Vec:
+    Vec(x: self.x + b.x)
+  fn *(self, k: F64) -> Vec:
+    Vec(x: self.x * k)
+fn bump(v: inout Vec) -> Vec:
+  v.x += 1.0
+  v
+fn main():
+  var v = Vec(x: 1.0)
+  let _ = v + bump(v!)
+--- error E106 12:11
