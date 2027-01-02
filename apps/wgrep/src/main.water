@@ -337,6 +337,7 @@ fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: 
         return e
       e: IoError:
         return e
+  return mapped(p, sh, me!, w!, buf, named) if p.map and not named and read_whole(path, buf!)?
   if p.map and not (p.split and sh.threads > 1 and fs.info(path)?.size >= SPLIT):
     with whole = Arena.new()
     let text = fs.map(path, in: whole)?
@@ -346,6 +347,15 @@ fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: 
   let hit = file(p, sh, me!, w!, buf!, input!, named)
   fs.close(f)
   hit
+# Reads a file of a folder if it is not large, and returns whether that is all of it. Giving a file to the memory and taking it away again takes
+# longer than reading it, above all with several tasks, which have to wait for each other there.
+fn read_whole(path: Str, buf: inout Str, fs: cap Fs) -> Bool | FsError:
+  let f = fs.open(path)?
+  var n = fs.read_next(f, buf!, buf.len(), READ)
+  while n is Int and n != 0 and buf.len() < WHOLE:
+    n = fs.read_next(f, buf!, 0, buf.len())
+  fs.close(f)
+  n? == 0
 fn mapped(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: Str, named: Bool) -> Bool:
   let coded = encodings.is_coded(p.a.encoding, text)
   return search.all_of(p, w!, me.out!, encodings.decoded(p.a.encoding, text), named) if coded
@@ -733,6 +743,17 @@ test "statistics of files and folders":
   test.fs.put("f", "foo\n")
   for _ in 0..20:
     assert printed(["--stats", "-j2", "foo", "f", "d"], test.fs)?.contains("\n40001 matches\n")
+
+test "mapped files of a folder":
+  # Small ones are read, and only the larger ones are mapped.
+  let sizes = [0, 1, 3, 4, READ / 2, WHOLE - 1, WHOLE, WHOLE + 1, 2 * WHOLE + 5]
+  for n in sizes:
+    test.fs.put("d/{n}", "foo bar\nbar\n".repeat(n / 12 + 1)[0..n])
+  for flags in [["-n"], ["-c", "--include-zero"], ["-o", "-b"]]:
+    var want = ""
+    for n in sizes.map(n => str(n)).sort():
+      want += printed([..flags.copy(), "-H", "--no-mmap", "foo", "d/{n}"], test.fs)?
+    assert printed([..flags.copy(), "--mmap", "--sort", "path", "foo", "d"], test.fs)? == want
 
 @timeout(60.s)
 test "several tasks for one file":
