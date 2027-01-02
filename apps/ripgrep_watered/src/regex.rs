@@ -406,10 +406,12 @@ fn line_around(text: &[u8], i: Int, least: Int) -> Span {
 }
 
 // How many lines have a byte like `b`, which is one unit of a needle, in them. Lines end with `\n`.
-fn lines_with(text: &[u8], b: Int) -> Int {
-    let want = Simd::splat(needle::low(b) as u8);
-    let fold = Simd::splat((b >> 3 & 32) as u8);
-    let end = Simd::splat(10);
+widest!(fn lines_with(text: &[u8], b: Int) -> Int = lines_by);
+#[inline(always)]
+fn lines_by<V: Vector>(text: &[u8], b: Int) -> Int {
+    let want = V::splat(needle::low(b) as u8);
+    let fold = V::splat((b >> 3 & 32) as u8);
+    let end = V::splat(10);
     let last = text.n() / 64 * 64;
     let rest = text!(text.rest(last), [10u8; 64][..]);
     let mut n = 0;
@@ -422,7 +424,7 @@ fn lines_with(text: &[u8], b: Int) -> Int {
             rest.cut(0, 64)
         };
         let hits = marks(part, want, fold) as u64;
-        let ends = marks(part, end, Simd::splat(0)) as u64;
+        let ends = marks(part, end, V::splat(0)) as u64;
         let any = hits | ends;
         // A one is added where each line starts. It moves through everything that is neither, and stops at the first hit or end.
         let gaps = any ^ u64::MAX;
@@ -434,10 +436,13 @@ fn lines_with(text: &[u8], b: Int) -> Int {
     n
 }
 // One bit for each of 64 bytes
-fn marks(x: &[u8], want: Simd, fold: Simd) -> Int {
-    let a = (Simd::load(x, 0) | fold).eq(want).bits();
-    let b = (Simd::load(x, 16) | fold).eq(want).bits();
-    let c = (Simd::load(x, 32) | fold).eq(want).bits();
-    let d = (Simd::load(x, 48) | fold).eq(want).bits();
-    a | b << 16 | c << 32 | d << 48
+#[inline(always)]
+fn marks<V: Vector>(x: &[u8], want: V, fold: V) -> Int {
+    let mut bits = 0;
+    let mut i = 0;
+    while i < 64 {
+        bits |= (V::load(x, i) | fold).eq(want).bits() << i;
+        i += V::LEN;
+    }
+    bits
 }

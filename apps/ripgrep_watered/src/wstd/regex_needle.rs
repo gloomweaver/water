@@ -113,7 +113,8 @@ impl Needle {
     }
 
     // `find` for a plain word
-    fn find_word(&self, text: &[u8], from: Int) -> Int {
+    #[inline(always)]
+    fn find_word<V: Vector>(&self, text: &[u8], from: Int) -> Int {
         let last = text.n() - self.word.n(); // the last place where it can start
         let n = last + 1 - from;
         if n <= 0 {
@@ -125,8 +126,8 @@ impl Needle {
         // What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
         let ta = text.cut(from + self.a, from + self.a + n);
         let tb = text.cut(from + self.b, from + self.b + n);
-        let want_a = Simd::splat(self.word[u(self.a)]);
-        let want_b = Simd::splat(self.word[u(self.b)]);
+        let want_a = V::splat(self.word[u(self.a)]);
+        let want_b = V::splat(self.word[u(self.b)]);
         let mut k = 0;
         let mut tries = 0;
         while k + 64 <= n {
@@ -172,14 +173,17 @@ impl Needle {
     }
 
     // Where it starts among the 64 places from `i` on, or -1
-    fn in_block(&self, text: &[u8], i: Int, want_a: Simd, want_b: Simd) -> Int {
+    #[inline(always)]
+    fn in_block<V: Vector>(&self, text: &[u8], i: Int, want_a: V, want_b: V) -> Int {
         let ta = text.cut(i + self.a, i + self.a + 64);
         let tb = text.cut(i + self.b, i + self.b + 64);
         // One bit for each place where both bytes fit
-        let mut bits = both(ta, tb, 0, want_a, want_b)
-            | both(ta, tb, 16, want_a, want_b) << 16
-            | both(ta, tb, 32, want_a, want_b) << 32
-            | both(ta, tb, 48, want_a, want_b) << 48;
+        let mut bits = 0;
+        let mut k = 0;
+        while k < 64 {
+            bits |= both(ta, tb, k, want_a, want_b).bits() << k;
+            k += V::LEN;
+        }
         while bits != 0 {
             let p = i + bits.trailing_zeros() as Int;
             if self.is_at(text, p) {
@@ -209,26 +213,30 @@ impl Needle {
 
     // Where it is first, from `from` on, or -1
     pub fn find(&self, text: &[u8], from: Int) -> Int {
+        find(self, text, from)
+    }
+    #[inline(always)]
+    fn find_by<V: Vector>(&self, text: &[u8], from: Int) -> Int {
         if !self.word.is_empty() {
-            return self.find_word(text, from);
+            return self.find_word::<V>(text, from);
         }
         let x = self.bytes[u(self.a)];
         let y = self.bytes[u(self.b)];
         let z = self.bytes[u(self.c)];
-        let want_a = Simd::splat(low(x) as u8);
-        let want_b = Simd::splat(low(y) as u8);
-        let want_c = Simd::splat(low(z) as u8);
-        let fold_a = Simd::splat((x >> 3 & 32) as u8);
-        let fold_b = Simd::splat((y >> 3 & 32) as u8);
-        let fold_c = Simd::splat((z >> 3 & 32) as u8);
-        let wide_a = Simd::splat((x >> 9) as u8);
-        let wide_b = Simd::splat((y >> 9) as u8);
-        let wide_c = Simd::splat((z >> 9) as u8);
+        let want_a = V::splat(low(x) as u8);
+        let want_b = V::splat(low(y) as u8);
+        let want_c = V::splat(low(z) as u8);
+        let fold_a = V::splat((x >> 3 & 32) as u8);
+        let fold_b = V::splat((y >> 3 & 32) as u8);
+        let fold_c = V::splat((z >> 3 & 32) as u8);
+        let wide_a = V::splat((x >> 9) as u8);
+        let wide_b = V::splat((y >> 9) as u8);
+        let wide_c = V::splat((z >> 9) as u8);
         let last = text.n() - self.bytes.n(); // the last place where it can start
         let narrow = x < WIDE && y < WIDE;
         let mut i = from;
         let mut tries = 0;
-        while i + 15 <= last {
+        while i + V::LEN <= last + 1 {
             // What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
             let n = last + 1 - i;
             let ta = text.cut(i + self.a, i + self.a + n);
@@ -285,11 +293,11 @@ impl Needle {
                 continue;
             }
             let end = min(n, k + 64);
-            while k + 16 <= end {
-                let m = ((Simd::load(ta, k) | fold_a) - want_a).le(wide_a)
-                    & ((Simd::load(tb, k) | fold_b) - want_b).le(wide_b);
+            while k + V::LEN <= end {
+                let m = in_range(ta, k, want_a, fold_a, wide_a)
+                    & in_range(tb, k, want_b, fold_b, wide_b);
                 if m.any() {
-                    let mut bits = (m & ((Simd::load(tc, k) | fold_c) - want_c).le(wide_c)).bits();
+                    let mut bits = (m & in_range(tc, k, want_c, fold_c, wide_c)).bits();
                     while bits != 0 {
                         let p = i + k + bits.trailing_zeros() as Int;
                         if self.at(text, p) {
@@ -298,7 +306,7 @@ impl Needle {
                         bits &= bits.wrapping_sub(1);
                     }
                 }
-                k += 16;
+                k += V::LEN;
             }
             i += k;
         }
@@ -312,49 +320,75 @@ impl Needle {
     }
 }
 
-// One bit for each of 16 places where both bytes are
-fn both(x: &[u8], y: &[u8], at: Int, a: Simd, b: Simd) -> Int {
-    (Simd::load(x, at).eq(a) & Simd::load(y, at).eq(b)).bits()
+widest!(fn find(n: &Needle, text: &[u8], from: Int) -> Int = find_by);
+#[inline(always)]
+fn find_by<V: Vector>(n: &Needle, text: &[u8], from: Int) -> Int {
+    n.find_by::<V>(text, from)
 }
+
 // Whether a byte is somewhere in 128 bytes
-fn one(x: &[u8], a: Simd) -> bool {
-    let k = Simd::load(x, 0).eq(a) | Simd::load(x, 16).eq(a);
-    let l = Simd::load(x, 32).eq(a) | Simd::load(x, 48).eq(a);
-    let m = Simd::load(x, 64).eq(a) | Simd::load(x, 80).eq(a);
-    let n = Simd::load(x, 96).eq(a) | Simd::load(x, 112).eq(a);
-    (k | l | m | n).any()
+#[inline(always)]
+fn one<V: Vector>(x: &[u8], a: V) -> bool {
+    let mut all = V::load(x, 0).eq(a);
+    let mut i = V::LEN;
+    while i < 128 {
+        all = all | V::load(x, i).eq(a);
+        i += V::LEN;
+    }
+    all.any()
 }
-fn one_fold(x: &[u8], a: Simd, f: Simd) -> bool {
-    let k = (Simd::load(x, 0) | f).eq(a) | (Simd::load(x, 16) | f).eq(a);
-    let l = (Simd::load(x, 32) | f).eq(a) | (Simd::load(x, 48) | f).eq(a);
-    let m = (Simd::load(x, 64) | f).eq(a) | (Simd::load(x, 80) | f).eq(a);
-    let n = (Simd::load(x, 96) | f).eq(a) | (Simd::load(x, 112) | f).eq(a);
-    (k | l | m | n).any()
+#[inline(always)]
+fn one_fold<V: Vector>(x: &[u8], a: V, f: V) -> bool {
+    let mut all = (V::load(x, 0) | f).eq(a);
+    let mut i = V::LEN;
+    while i < 128 {
+        all = all | (V::load(x, i) | f).eq(a);
+        i += V::LEN;
+    }
+    all.any()
 }
-// Whether both bytes are at the same place somewhere in 64 bytes each
-fn pairs(x: &[u8], y: &[u8], a: Simd, b: Simd) -> bool {
-    let m = Simd::load(x, 0).eq(a) & Simd::load(y, 0).eq(b)
-        | Simd::load(x, 16).eq(a) & Simd::load(y, 16).eq(b);
-    let n = Simd::load(x, 32).eq(a) & Simd::load(y, 32).eq(b)
-        | Simd::load(x, 48).eq(a) & Simd::load(y, 48).eq(b);
-    (m | n).any()
+// The lanes where both bytes are at the same place
+#[inline(always)]
+fn both<V: Vector>(x: &[u8], y: &[u8], i: Int, a: V, b: V) -> V {
+    V::load(x, i).eq(a) & V::load(y, i).eq(b)
+}
+// Whether that is so somewhere in 64 bytes each
+#[inline(always)]
+fn pairs<V: Vector>(x: &[u8], y: &[u8], a: V, b: V) -> bool {
+    let mut all = both(x, y, 0, a, b);
+    let mut i = V::LEN;
+    while i < 64 {
+        all = all | both(x, y, i, a, b);
+        i += V::LEN;
+    }
+    all.any()
 }
 // In both cases
-fn fold_pairs(x: &[u8], y: &[u8], a: Simd, b: Simd, f: Simd, g: Simd) -> bool {
-    let m = (Simd::load(x, 0) | f).eq(a) & (Simd::load(y, 0) | g).eq(b)
-        | (Simd::load(x, 16) | f).eq(a) & (Simd::load(y, 16) | g).eq(b);
-    let n = (Simd::load(x, 32) | f).eq(a) & (Simd::load(y, 32) | g).eq(b)
-        | (Simd::load(x, 48) | f).eq(a) & (Simd::load(y, 48) | g).eq(b);
-    (m | n).any()
+#[inline(always)]
+fn fold_pairs<V: Vector>(x: &[u8], y: &[u8], a: V, b: V, f: V, g: V) -> bool {
+    let mut all = (V::load(x, 0) | f).eq(a) & (V::load(y, 0) | g).eq(b);
+    let mut i = V::LEN;
+    while i < 64 {
+        all = all | (V::load(x, i) | f).eq(a) & (V::load(y, i) | g).eq(b);
+        i += V::LEN;
+    }
+    all.any()
 }
 // The same for ranges of bytes
+#[inline(always)]
+fn in_range<V: Vector>(x: &[u8], i: Int, a: V, f: V, v: V) -> V {
+    ((V::load(x, i) | f) - a).le(v)
+}
 #[allow(clippy::too_many_arguments)]
-fn wide_pairs(x: &[u8], y: &[u8], a: Simd, b: Simd, f: Simd, g: Simd, v: Simd, w: Simd) -> bool {
-    let k = ((Simd::load(x, 0) | f) - a).le(v) & ((Simd::load(y, 0) | g) - b).le(w);
-    let l = ((Simd::load(x, 16) | f) - a).le(v) & ((Simd::load(y, 16) | g) - b).le(w);
-    let m = ((Simd::load(x, 32) | f) - a).le(v) & ((Simd::load(y, 32) | g) - b).le(w);
-    let n = ((Simd::load(x, 48) | f) - a).le(v) & ((Simd::load(y, 48) | g) - b).le(w);
-    (k | l | m | n).any()
+#[inline(always)]
+fn wide_pairs<V: Vector>(x: &[u8], y: &[u8], a: V, b: V, f: V, g: V, v: V, w: V) -> bool {
+    let mut all = in_range(x, 0, a, f, v) & in_range(y, 0, b, g, w);
+    let mut i = V::LEN;
+    while i < 64 {
+        all = all | in_range(x, i, a, f, v) & in_range(y, i, b, g, w);
+        i += V::LEN;
+    }
+    all.any()
 }
 
 // ---- from the tree

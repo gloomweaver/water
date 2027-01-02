@@ -1,7 +1,7 @@
 // A quick search for many texts at once, which others call Teddy. `std/regex_words.water`
 //
 // Three bytes of each text tell it from most other places. Each text belongs to one of 8 groups, and for each of the three bytes there are two
-// tables, for the lower and the upper half of a byte, with one bit for each group. `Simd` looks up 16 places at once. Where a bit is left
+// tables, for the lower and the upper half of a byte, with one bit for each group. `Simd` looks up 16 or 32 places at once. Where a bit is left
 // after all six, a text of its group may be, so those are compared.
 use super::regex_needle as needle;
 use crate::rt::*;
@@ -200,20 +200,22 @@ fn hits(groups: &[Group], used: Int) -> Int {
 
 // Where the keys of the first text are that begins at `from` or later, or NONE or CROWDED. The text begins at most `words[BEFORE]` bytes before
 // that place, and so does no other one.
-pub fn find(words: &[u8], text: &[u8], from: Int) -> Int {
+widest!(pub fn find(words: &[u8], text: &[u8], from: Int) -> Int = find_by);
+#[inline(always)]
+fn find_by<V: Vector>(words: &[u8], text: &[u8], from: Int) -> Int {
     let table = words.cut(0, STARTS);
-    let low_a = Simd::load(table, 0);
-    let high_a = Simd::load(table, 16);
-    let low_b = Simd::load(table, 32);
-    let high_b = Simd::load(table, 48);
-    let low_c = Simd::load(table, 64);
-    let high_c = Simd::load(table, 80);
+    let low_a = V::repeat(Simd::load(table, 0));
+    let high_a = V::repeat(Simd::load(table, 16));
+    let low_b = V::repeat(Simd::load(table, 32));
+    let high_b = V::repeat(Simd::load(table, 48));
+    let low_c = V::repeat(Simd::load(table, 64));
+    let high_c = V::repeat(Simd::load(table, 80));
     let step = words[u(STEP)] as Int;
     let last = text.n() - (KEYS - 1) * step; // behind the last place with all keys
     let mut i = from;
     let mut wrong = 0;
     let mut near = min(last, from + 512); // Where matches are close to each other, it is there already.
-    while i + 16 <= last {
+    while i + V::LEN <= last {
         if i >= near {
             // Fetches the next part of the text from memory. Some processors do not ask for enough of it ahead by themselves.
             near = min(last, i + PART);
@@ -236,11 +238,11 @@ pub fn find(words: &[u8], text: &[u8], from: Int) -> Int {
             i += 64;
         }
         let end = min(last, i + 64);
-        while i + 16 <= end {
+        while i + V::LEN <= end {
             let m = key(text, i, low_a, high_a)
                 & key(text, i + step, low_b, high_b)
                 & key(text, i + 2 * step, low_c, high_c);
-            let mut bits = m.ne(Simd::splat(0)).bits();
+            let mut bits = m.ne(V::splat(0)).bits();
             while bits != 0 {
                 let p = i + bits.trailing_zeros() as Int;
                 if is_at(words, text, p, from) {
@@ -249,7 +251,7 @@ pub fn find(words: &[u8], text: &[u8], from: Int) -> Int {
                 wrong += 1;
                 bits &= bits - 1;
             }
-            i += 16;
+            i += V::LEN;
         }
         if wrong > 256 + (i - from) / 32 {
             return CROWDED;
@@ -264,29 +266,33 @@ pub fn find(words: &[u8], text: &[u8], from: Int) -> Int {
     NONE
 }
 
-// The groups that have this byte as one of their keys, for 16 places
-fn key(text: &[u8], at: Int, low: Simd, high: Simd) -> Simd {
-    let v = Simd::load(text, at);
+// The groups that have this byte as one of their keys, for as many places as a vector has lanes
+#[inline(always)]
+fn key<V: Vector>(text: &[u8], at: Int, low: V, high: V) -> V {
+    let v = V::load(text, at);
     low.at(v) & high.at(v.high())
 }
 // Whether a group has its keys somewhere in 64 places. Each of the three texts is where one of them would be.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn some(
+fn some<V: Vector>(
     a: &[u8],
     b: &[u8],
     c: &[u8],
-    low_a: Simd,
-    high_a: Simd,
-    low_b: Simd,
-    high_b: Simd,
-    low_c: Simd,
-    high_c: Simd,
+    low_a: V,
+    high_a: V,
+    low_b: V,
+    high_b: V,
+    low_c: V,
+    high_c: V,
 ) -> bool {
-    let m = key(a, 0, low_a, high_a) & key(b, 0, low_b, high_b) & key(c, 0, low_c, high_c)
-        | key(a, 16, low_a, high_a) & key(b, 16, low_b, high_b) & key(c, 16, low_c, high_c);
-    let n = key(a, 32, low_a, high_a) & key(b, 32, low_b, high_b) & key(c, 32, low_c, high_c)
-        | key(a, 48, low_a, high_a) & key(b, 48, low_b, high_b) & key(c, 48, low_c, high_c);
-    (m | n).ne(Simd::splat(0)).any()
+    let mut all = key(a, 0, low_a, high_a) & key(b, 0, low_b, high_b) & key(c, 0, low_c, high_c);
+    let mut i = V::LEN;
+    while i < 64 {
+        all = all | key(a, i, low_a, high_a) & key(b, i, low_b, high_b) & key(c, i, low_c, high_c);
+        i += V::LEN;
+    }
+    all.ne(V::splat(0)).any()
 }
 
 // Reads one byte of each 64

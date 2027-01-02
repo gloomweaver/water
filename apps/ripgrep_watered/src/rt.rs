@@ -2,6 +2,7 @@
 // translation, function by function, and this is what it stands on. It uses the standard library of Rust where that does the same, and `libc` where
 // Water calls the system in a way that the standard library has not.
 use std::collections::VecDeque;
+use std::ops::{Add, BitAnd, BitOr, Sub};
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -226,81 +227,134 @@ pub fn str(n: Int) -> Str {
     text!(n)
 }
 
-// ---- Simd<U8, 16>
+// ---- vectors of bytes: `Simd<U8, 16>`, and `Wide` with 32 bytes
 
-#[derive(Clone, Copy)]
-pub struct Simd(imp::V);
-
-impl Simd {
+// What both have. A function for `V: Vector` is like one with `Simd.Max<U8>` in Water. `#[inline(always)]` takes its parts into the version for AVX2.
+pub trait Vector:
+    Copy + BitOr<Output = Self> + BitAnd<Output = Self> + Add<Output = Self> + Sub<Output = Self>
+{
+    const LEN: Int;
+    fn load(x: &[u8], at: Int) -> Self;
+    fn splat(b: u8) -> Self;
+    // The same 16 bytes in each half
+    fn repeat(v: Simd) -> Self;
+    fn eq(self, b: Self) -> Self;
+    fn min(self, b: Self) -> Self;
+    fn not(self) -> Self;
+    fn pick(self, a: Self, b: Self) -> Self;
+    fn bits(self) -> Int;
+    fn sum(self) -> Int;
+    // `v >> 4`
+    fn high(self) -> Self;
+    // For each byte of an index, the byte of `self` at the place in its lowest 4 bits, among the 16 bytes next to it
+    fn at(self, i: Self) -> Self;
     #[inline(always)]
-    pub fn load(x: &[u8], at: Int) -> Simd {
-        let p = u(at);
-        assert!(x.len() >= 16 && p <= x.len() - 16);
-        // Checked above
-        Simd(unsafe { imp::load(x.as_ptr().add(p)) })
-    }
-    // For each of the 16 bytes of an index, the byte of `self` at the place in its lowest 4 bits
-    #[inline(always)]
-    pub fn at(self, i: Simd) -> Simd {
-        Simd(imp::table(self.0, (i & Simd::splat(15)).0))
-    }
-    #[inline(always)]
-    pub fn le(self, b: Simd) -> Simd {
+    fn le(self, b: Self) -> Self {
         self.min(b).eq(self)
     }
     #[inline(always)]
-    pub fn ne(self, b: Simd) -> Simd {
-        Simd(imp::not(self.eq(b).0))
+    fn ne(self, b: Self) -> Self {
+        self.eq(b).not()
     }
     #[inline(always)]
-    pub fn any(self) -> bool {
+    fn any(self) -> bool {
         self.bits() != 0
-    }
-    #[inline(always)]
-    pub fn pick(self, a: Simd, b: Simd) -> Simd {
-        Simd(imp::pick(self.0, a.0, b.0))
-    }
-    #[inline(always)]
-    pub fn splat(b: u8) -> Simd {
-        Simd(imp::splat(b))
-    }
-    #[inline(always)]
-    pub fn eq(self, b: Simd) -> Simd {
-        Simd(imp::eq(self.0, b.0))
-    }
-    #[inline(always)]
-    pub fn min(self, b: Simd) -> Simd {
-        Simd(imp::min(self.0, b.0))
-    }
-    #[inline(always)]
-    pub fn bits(self) -> Int {
-        imp::bits(self.0)
-    }
-    #[inline(always)]
-    pub fn sum(self) -> Int {
-        imp::sum(self.0)
-    }
-    // `v >> 4`
-    #[inline(always)]
-    pub fn high(self) -> Simd {
-        Simd(imp::high(self.0))
     }
 }
 macro_rules! op {
-    ($t:ident, $f:ident, $g:ident) => {
-        impl std::ops::$t for Simd {
-            type Output = Simd;
+    ($name:ident, $imp:ident, $t:ident, $f:ident, $g:ident) => {
+        impl $t for $name {
+            type Output = $name;
             #[inline(always)]
-            fn $f(self, b: Simd) -> Simd {
-                Simd(imp::$g(self.0, b.0))
+            fn $f(self, b: $name) -> $name {
+                $name($imp::$g(self.0, b.0))
             }
         }
     };
 }
-op!(BitOr, bitor, or);
-op!(BitAnd, bitand, and);
-op!(Add, add, add);
-op!(Sub, sub, sub);
+macro_rules! vector {
+    ($name:ident, $len:literal, $imp:ident) => {
+        #[derive(Clone, Copy)]
+        pub struct $name($imp::V);
+        impl Vector for $name {
+            const LEN: Int = $len;
+            #[inline(always)]
+            fn load(x: &[u8], at: Int) -> Self {
+                let p = u(at);
+                assert!(x.len() >= $len && p <= x.len() - $len);
+                // Checked above
+                $name(unsafe { $imp::load(x.as_ptr().add(p)) })
+            }
+            #[inline(always)]
+            fn splat(b: u8) -> Self {
+                $name($imp::splat(b))
+            }
+            #[inline(always)]
+            fn repeat(v: Simd) -> Self {
+                $name($imp::repeat(v.0))
+            }
+            #[inline(always)]
+            fn eq(self, b: Self) -> Self {
+                $name($imp::eq(self.0, b.0))
+            }
+            #[inline(always)]
+            fn min(self, b: Self) -> Self {
+                $name($imp::min(self.0, b.0))
+            }
+            #[inline(always)]
+            fn not(self) -> Self {
+                $name($imp::not(self.0))
+            }
+            #[inline(always)]
+            fn pick(self, a: Self, b: Self) -> Self {
+                $name($imp::pick(self.0, a.0, b.0))
+            }
+            #[inline(always)]
+            fn bits(self) -> Int {
+                $imp::bits(self.0)
+            }
+            #[inline(always)]
+            fn sum(self) -> Int {
+                $imp::sum(self.0)
+            }
+            #[inline(always)]
+            fn high(self) -> Self {
+                $name($imp::high(self.0))
+            }
+            #[inline(always)]
+            fn at(self, i: Self) -> Self {
+                $name($imp::table(self.0, (i & Self::splat(15)).0))
+            }
+        }
+        op!($name, $imp, BitOr, bitor, or);
+        op!($name, $imp, BitAnd, bitand, and);
+        op!($name, $imp, Add, add, add);
+        op!($name, $imp, Sub, sub, sub);
+    };
+}
+vector!(Simd, 16, imp);
+#[cfg(target_arch = "x86_64")]
+vector!(Wide, 32, wide);
+
+// A function that calls one for `V: Vector` with the widest vectors that the processor has
+macro_rules! widest {
+    ($v:vis fn $name:ident($($x:ident: $t:ty),*) -> $r:ty = $of:ident) => {
+        $v fn $name($($x: $t),*) -> $r {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn wide($($x: $t),*) -> $r {
+                    $of::<Wide>($($x),*)
+                }
+                if has_avx2() {
+                    // The processor has it.
+                    return unsafe { wide($($x),*) };
+                }
+            }
+            $of::<Simd>($($x),*)
+        }
+    };
+}
 
 #[cfg(target_arch = "x86_64")]
 mod imp {
@@ -317,6 +371,10 @@ mod imp {
     #[inline(always)]
     pub fn splat(b: u8) -> V {
         unsafe { _mm_set1_epi8(b as i8) }
+    }
+    #[inline(always)]
+    pub fn repeat(v: V) -> V {
+        v
     }
     #[inline(always)]
     pub fn not(a: V) -> V {
@@ -344,8 +402,14 @@ mod imp {
     // The first x86-64 processors do not have `pshufb`. As in Water, one comparison is left for that.
     // Written once, before there are other threads. As an atomic it would be read again for each use, while a plain value is read once for a loop, as in Water.
     static mut HAS: bool = false;
+    static mut HAS_AVX2: bool = false;
     pub fn look_at_processor() {
         unsafe { HAS = is_x86_feature_detected!("ssse3") };
+        unsafe { HAS_AVX2 = is_x86_feature_detected!("avx2") };
+    }
+    #[inline(always)]
+    pub fn has_avx2() -> bool {
+        unsafe { HAS_AVX2 }
     }
     #[cold]
     #[inline(never)]
@@ -368,6 +432,51 @@ mod imp {
         r
     }
 }
+// Only called where the processor has AVX2
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use std::arch::x86_64::*;
+    pub type V = __m256i;
+    macro_rules! two {
+        ($($f:ident $i:ident),*) => { $(#[inline(always)] pub fn $f(a: V, b: V) -> V { unsafe { $i(a, b) } })* };
+    }
+    two!(or _mm256_or_si256, and _mm256_and_si256, add _mm256_add_epi8, sub _mm256_sub_epi8, eq _mm256_cmpeq_epi8, min _mm256_min_epu8, table _mm256_shuffle_epi8);
+    #[inline(always)]
+    pub unsafe fn load(p: *const u8) -> V {
+        _mm256_loadu_si256(p.cast())
+    }
+    #[inline(always)]
+    pub fn splat(b: u8) -> V {
+        unsafe { _mm256_set1_epi8(b as i8) }
+    }
+    #[inline(always)]
+    pub fn repeat(v: __m128i) -> V {
+        unsafe { _mm256_broadcastsi128_si256(v) }
+    }
+    #[inline(always)]
+    pub fn not(a: V) -> V {
+        unsafe { _mm256_xor_si256(a, _mm256_set1_epi8(-1)) }
+    }
+    #[inline(always)]
+    pub fn pick(m: V, a: V, b: V) -> V {
+        unsafe { _mm256_blendv_epi8(b, a, m) }
+    }
+    #[inline(always)]
+    pub fn bits(a: V) -> i64 {
+        unsafe { _mm256_movemask_epi8(a) as u32 as i64 }
+    }
+    #[inline(always)]
+    pub fn sum(a: V) -> i64 {
+        unsafe {
+            let s: [i64; 4] = std::mem::transmute(_mm256_sad_epu8(a, _mm256_setzero_si256()));
+            s[0] + s[1] + s[2] + s[3]
+        }
+    }
+    #[inline(always)]
+    pub fn high(a: V) -> V {
+        unsafe { _mm256_and_si256(_mm256_srli_epi16::<4>(a), _mm256_set1_epi8(15)) }
+    }
+}
 #[cfg(target_arch = "aarch64")]
 mod imp {
     use std::arch::aarch64::*;
@@ -383,6 +492,10 @@ mod imp {
     #[inline(always)]
     pub fn splat(b: u8) -> V {
         unsafe { vdupq_n_u8(b) }
+    }
+    #[inline(always)]
+    pub fn repeat(v: V) -> V {
+        v
     }
     #[inline(always)]
     pub fn not(a: V) -> V {
@@ -411,6 +524,8 @@ mod imp {
     }
     pub fn look_at_processor() {}
 }
+#[cfg(target_arch = "x86_64")]
+pub use imp::has_avx2;
 pub use imp::look_at_processor;
 
 // ---- what tasks share
